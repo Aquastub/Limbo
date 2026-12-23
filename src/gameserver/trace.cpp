@@ -991,9 +991,13 @@ static void __fastcall ProcessEventHook(uintptr_t object, void* edx, uintptr_t f
     if (!calls.empty()) RunPending(calls);
     if (gameThread) {
         game::Tick();
-        if (info.event) game::OnEvent(info.event, object, params);
+        if (info.event) {
+            game::BeforeEvent(info.event, object, params);
+            game::OnEvent(info.event, object, params);
+        }
     }
     g_original(object, edx, function, params);
+    if (gameThread && info.event) game::AfterEvent(info.event, object, params);
     if (info.muzzle && params) weapons::AfterMuzzleLocation(object, static_cast<float*>(params));
 
     // ReadyToStartMatch's only parameter is its bool return value.
