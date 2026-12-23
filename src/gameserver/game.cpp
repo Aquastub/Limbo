@@ -264,7 +264,7 @@ void RefreshBuildingHealth() {
     }
 }
 
-void BeforeEvent(int event, uintptr_t object, void* params) {
+void BeforeBuildingEvent(int event, uintptr_t object, void* params) {
     if (event != kCreateBuildingActor) return;
     g_pendingBuildingPlacement = {};
     if (net::IsClient() || !params || !engine::IsLive(object) || !engine::IsA(object, "FortPlayerController")) return;
@@ -296,7 +296,7 @@ void BeforeEvent(int event, uintptr_t object, void* params) {
     pending.valid = true;
 }
 
-void AfterEvent(int event, uintptr_t object, void*) {
+void AfterBuildingEvent(int event, uintptr_t object, void*) {
     if (event != kCreateBuildingActor) return;
     PendingBuildingPlacement pending = std::move(g_pendingBuildingPlacement);
     g_pendingBuildingPlacement = {};
@@ -540,6 +540,14 @@ void Advance(ULONGLONG now) {
     }
 }
 }  // namespace
+
+void BeforeEvent(int event, uintptr_t object, void* params) {
+    BeforeBuildingEvent(event, object, params);
+}
+
+void AfterEvent(int event, uintptr_t object, void* params) {
+    AfterBuildingEvent(event, object, params);
+}
 
 void Install() {
     zone::Install();
