@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <algorithm>
 #include <functional>
+#include <utility>
 #include <vector>
 
 namespace game {
