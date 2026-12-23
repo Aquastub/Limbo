@@ -146,8 +146,8 @@ using engine::At;
 
 namespace {
 enum Event { kNone, kMatchState, kRestartPlayer, kHudEnterState, kPickup, kExecuteItem, kConsoleCommand, kWorldTick,
-             kHudZoneCompleted, kCraftRequest, kDisassembleRequest, kSwapRequest, kEquipRequest, kBuildingDamaged,
-             kLeaveZone, kStormshieldUsed };
+             kHudZoneCompleted, kCraftRequest, kDisassembleRequest, kSwapRequest, kEquipRequest, kCreateBuildingActor,
+             kBuildingDamaged, kLeaveZone, kStormshieldUsed };
 const struct {
     const char* path;
     Event event;
@@ -167,6 +167,8 @@ const struct {
     { "/Script/FortniteGame.FortPlayerController.ServerDisassembleInventoryItem", kDisassembleRequest },
     { "/Script/FortniteGame.FortQuickBars.ServerSwapItemsInternal", kSwapRequest },
     { "/Script/FortniteGame.FortPawn.ServerInternalEquipWeapon", kEquipRequest },
+    // The build RPC is checked before the native placement and charged only after a new actor appears.
+    { "/Script/FortniteGame.FortPlayerController.ServerCreateBuildingActor", kCreateBuildingActor },
     // A building (tree, car, wall) took damage: its health bar learns of it only through the health set's OnRep.
     { "/Script/FortniteGame.BuildingActor.OnDamageServer", kBuildingDamaged },
     // The menu's Leave Zone (LeaveButton): the backpack is saved before the zone goes.
@@ -239,6 +241,14 @@ void LoadMission(const std::wstring& path) {
 
 // Damaged buildings, refreshed on the next world tick (their health is final by then). Game thread only.
 std::vector<uintptr_t> g_damagedBuildings;
+struct PendingBuildingPlacement {
+    uintptr_t pc = 0;
+    uintptr_t buildingClass = 0;
+    float location[3] = {};
+    std::vector<uintptr_t> existingActors;
+    bool valid = false;
+};
+PendingBuildingPlacement g_pendingBuildingPlacement;
 constexpr int BuildingAttributeSet = 0x2E0;  // ABuildingActor.BuildingAttributeSet, a UFortHealthSet
 
 // On a client the health set's replication (OnRep_Health) tells the building's health bar; damage done here never
@@ -251,6 +261,69 @@ void RefreshBuildingHealth() {
         uintptr_t set = engine::IsLive(building) ? engine::At<uint32_t>(building, BuildingAttributeSet) : 0;
         if (engine::IsA(set, "FortHealthSet") && onRep) engine::ProcessEvent(set, onRep, nullptr);
     }
+}
+
+void BeforeEvent(int event, uintptr_t object, void* params) {
+    if (event != kCreateBuildingActor) return;
+    g_pendingBuildingPlacement = {};
+    if (net::IsClient() || !params || !engine::IsLive(object) || !engine::IsA(object, "FortPlayerController")) return;
+
+    // OT6.5's ServerCreateBuildingActor starts with UClass* BuildingClass, followed by
+    // FVector_NetQuantize10 BuildLoc (12 bytes). Keep this validation before the native RPC.
+    const uintptr_t buildingClass = At<uint32_t>(reinterpret_cast<uintptr_t>(params), 0);
+    const std::string material = player::BuildingMaterialName(buildingClass);
+    if (material.empty() || !player::CanBuildWithMaterials(object, buildingClass)) {
+        At<uint32_t>(reinterpret_cast<uintptr_t>(params), 0) = 0; // native RPC rejects a null build class
+        LOG("building: placement refused; %s material is unavailable or class is unsupported",
+            material.empty() ? "unknown" : material.c_str());
+        return;
+    }
+
+    PendingBuildingPlacement& pending = g_pendingBuildingPlacement;
+    pending.pc = object;
+    pending.buildingClass = buildingClass;
+    memcpy(pending.location, reinterpret_cast<unsigned char*>(params) + 12, sizeof(pending.location));
+    for (uintptr_t actor : engine::FindAllA("BuildingSMActor")) {
+        if (!engine::IsLive(actor) || At<uint32_t>(actor, 0xC) != buildingClass) continue;
+        float location[3] = {};
+        if (!engine::Location(actor, location)) continue;
+        const float dx = location[0] - pending.location[0];
+        const float dy = location[1] - pending.location[1];
+        const float dz = location[2] - pending.location[2];
+        if (dx * dx + dy * dy + dz * dz <= 256.0f) pending.existingActors.push_back(actor);
+    }
+    pending.valid = true;
+}
+
+void AfterEvent(int event, uintptr_t object, void*) {
+    if (event != kCreateBuildingActor) return;
+    PendingBuildingPlacement pending = std::move(g_pendingBuildingPlacement);
+    g_pendingBuildingPlacement = {};
+    if (!pending.valid || pending.pc != object || !engine::IsLive(pending.pc)) return;
+
+    bool placed = false;
+    for (uintptr_t actor : engine::FindAllA("BuildingSMActor")) {
+        if (!engine::IsLive(actor) || At<uint32_t>(actor, 0xC) != pending.buildingClass ||
+            std::find(pending.existingActors.begin(), pending.existingActors.end(), actor) != pending.existingActors.end()) continue;
+        float location[3] = {};
+        if (!engine::Location(actor, location)) continue;
+        const float dx = location[0] - pending.location[0];
+        const float dy = location[1] - pending.location[1];
+        const float dz = location[2] - pending.location[2];
+        if (dx * dx + dy * dy + dz * dz <= 256.0f) { placed = true; break; }
+    }
+    if (!placed) return; // rejected/blocked placement: no cost
+    if (player::BuildingMaterialsFree(pending.pc)) {
+        LOG("building: free-build mode; no material debit for %s", engine::Name(pending.buildingClass).c_str());
+        return;
+    }
+    if (!player::ChargeBuildingMaterials(pending.pc, pending.buildingClass)) {
+        LOG("building: placed %s but the 10-unit %s debit failed",
+            engine::Name(pending.buildingClass).c_str(), player::BuildingMaterialName(pending.buildingClass).c_str());
+        return;
+    }
+    LOG("building: charged 10 %s for %s", player::BuildingMaterialName(pending.buildingClass).c_str(),
+        engine::Name(pending.buildingClass).c_str());
 }
 
 bool IsZone(uintptr_t gameMode) {
