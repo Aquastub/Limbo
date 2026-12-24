@@ -125,9 +125,6 @@ const KitItem kKit[] = {
     { L"/Game/Items/Weapons/BuildingTools/BuildingItemData_RoofS.BuildingItemData_RoofS", 1, 1, 3 },
     { L"/Game/Items/Weapons/BuildingTools/EditTool.EditTool", 1, -1, 0 },
     { L"/Game/Weapons/AmmoItemData/AmmoDataBulletsMedium.AmmoDataBulletsMedium", 30, -1, 0, false, true },
-    { L"/Game/Loot/ResourcePickups/WoodItemData.WoodItemData", 500, -1, 0, true },
-    { L"/Game/Loot/ResourcePickups/StoneItemData.StoneItemData", 500, -1, 0, true },
-    { L"/Game/Loot/ResourcePickups/MetalItemData.MetalItemData", 500, -1, 0, true },
 };
 
 
