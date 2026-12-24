@@ -181,7 +181,7 @@ const struct {
     bool* on;
 } kSwitches[] = {
     { "zone", &g_on.zone }, { "player", &g_on.player }, { "atlas", &g_on.atlas }, { "objectives", &g_on.objectives },
-    { "director", &g_on.director }, { "autostart", &g_on.autostart }, { "ui", &g_on.ui }, { "cheats", &g_on.cheats },
+    { "director", &g_on.director }, { "autostart", &g_on.autostart }, { "ui", &g_on.ui },
     { "endzone", &g_on.endzone }, { "results", &g_on.results }, { "inventory", &g_on.inventory },
     { "host", &g_on.host }, { "roamers", &g_on.roamers },
 };
