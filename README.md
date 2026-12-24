@@ -6,7 +6,7 @@ You need your own copy of the OT6.5 build. Limbo doesn't come with any game file
 
 ## What you can do
 
-- Play any mission from the Play tab, with your homebase fully built
+- Play missions from the Play tab and build up your homebase through progression
 - Play co-op with up to 4 people
 - Fight husks around the map
 - Chat with your friends
