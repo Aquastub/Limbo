@@ -88,7 +88,7 @@ int CraftFrom(uintptr_t definition, uintptr_t pc) {
         int have = player::CountItems(pc, item);
         if (have < count) missing += " " + std::to_string(count - have) + " " + engine::Name(item);
     }
-    if (!missing.empty() && !game::g_on.cheats) {
+    if (!missing.empty()) {
         LOG("inventory: can't craft %s, missing%s", engine::Name(result).c_str(), missing.c_str());
         return 0;
     }
@@ -102,7 +102,7 @@ int CraftFrom(uintptr_t definition, uintptr_t pc) {
     }
     player::Receive(pc, result, quantity);
     LOG("inventory: crafted %d x %s from %s; used%s%s", quantity, engine::Name(result).c_str(), engine::Name(definition).c_str(),
-        used.empty() ? " nothing" : used.c_str(), missing.empty() ? "" : (" (missing" + missing + ", free with cheats)").c_str());
+        used.empty() ? " nothing" : used.c_str(), missing.empty() ? "" : (" (missing" + missing + ")").c_str());
     return quantity;
 }
 
