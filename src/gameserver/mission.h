@@ -166,7 +166,6 @@ namespace player {
 void Reset();
 void Forget(uintptr_t pc);  // a joined player left: their controller's "kit given" mark goes
 bool Setup(uintptr_t pc, uintptr_t pawn);
-void ClientCheats(uintptr_t pc);
 void ListItems();                 // `items`: this copy's player's inventory and held weapon's clip
 bool ReleaseStasis(uintptr_t pawn);  // true if the pawn was in stasis
 void OnPickup(uintptr_t effect);
