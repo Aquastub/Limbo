@@ -12,7 +12,6 @@
 //   director    spawns the AI director and goal manager and points the compiled-out getters at them
 //   autostart   loads the zone's mission (GateWithBluGlo for now) once the zone and the player are ready
 //   ui          forces the in-game UI if the HUD has not come up 10 s after the player setup
-//   cheats      free building, infinite ammo and 100 BluGlo, for testing
 namespace game {
 
 void Install();  // at startup, before any zone loads
