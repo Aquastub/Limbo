@@ -2,8 +2,12 @@
 #include "engine.h"
 #include "log.h"
 #include "mission.h"
+#include "reflected_bool.h"
 #include <windows.h>
 #include <algorithm>
+#include <cmath>
+#include <iomanip>
+#include <locale>
 #include <map>
 #include <mutex>
 #include <set>
@@ -106,6 +110,9 @@ struct Loadout {
         int level;
     };
     std::vector<Structure> structures;  // the outposts' structures and their levels
+    struct Build { int region=0; std::string path; float pos[3]{}, rot[3]{}; int mirror=0; };
+    bool buildSchema=false;
+    std::vector<Build> builds;
 };
 
 // The materials given at the start (definition, path, count), for what was used or gathered by the end.
@@ -118,6 +125,10 @@ struct Material {
 // what was given and granted is kept per controller and per ability system.
 std::map<uintptr_t, std::vector<Material>> g_materials;  // by controller, game thread only
 std::map<uintptr_t, uint64_t> g_nextAutoSave;            // by controller
+int g_buildRestoreState=0; // 0 pending, 1 spawning, 2 verified, 3 failed
+size_t g_buildRestoreIndex=0;
+std::vector<Loadout::Build> g_buildRestore;
+uint64_t g_buildVerifyAt=0;
 
 // The ability system lives on the player state, so a respawned pawn has the hero's kits and stats already.
 // The ability systems the heroes' stats and kits went into, with their player's controller (forgotten when they leave).
@@ -168,6 +179,17 @@ Loadout Parse(const std::string& text, std::map<std::string, std::string>& schem
             std::string id, name;
             words >> id >> name;
             if (!id.empty() && !name.empty()) schematics[id] = name;
+        } else if (key == "build_schema") {
+            int schema=0; words>>schema; lobby.buildSchema=schema==1;
+        } else if (key == "build") {
+            Loadout::Build e; words>>e.region>>e.path;
+            for(float& x:e.pos) words>>x;
+            for(float& x:e.rot) words>>x;
+            words>>e.mirror;
+            if(words && e.region>=1 && e.region<=4 && (e.mirror==0 || e.mirror==1) &&
+               e.path.rfind("/Game/Building/ActorBlueprints/Player/",0)==0 && lobby.builds.size()<4096)
+                lobby.builds.push_back(e);
+            else lobby.buildSchema=false;
         } else if (key == "backpack") {
             Loadout::Carried carried{ "", 0, -1 };
             words >> carried.path >> carried.count >> carried.slot;
@@ -508,6 +530,7 @@ void Reset() {
     g_pawnClasses.clear();
     g_materials.clear();
     g_nextAutoSave.clear();
+    g_buildRestoreState=0; g_buildRestoreIndex=0; g_buildRestore.clear(); g_buildVerifyAt=0;
     std::lock_guard<std::mutex> guard(g_lock);
     g_entries.clear();
     g_generation++;
@@ -637,6 +660,99 @@ std::string PathOf(uintptr_t object) {
     return space == std::string::npos ? full : full.substr(space + 1);
 }
 
+// The native SaveBuildings implementation is a stub in this client. Persist the original
+// player-build class and transform, not a reconstruction from consumed materials.
+static bool CollectOutpostBuilds(std::vector<Loadout::Build>& builds) {
+    auto gm=engine::GameMode();
+    auto cls=engine::FindClass("/Script/FortniteGame.BuildingSMActor");
+    auto rot=engine::FindFunction("/Script/Engine.Actor.K2_GetActorRotation");
+    if(!engine::IsLive(gm) || !cls || !rot) return false;
+    engine::TArray actors{};
+    reinterpret_cast<void(__cdecl*)(uintptr_t,uintptr_t,engine::TArray*)>(engine::Va(0x016B4FB0))(gm,cls,&actors);
+    bool ok=actors.num>=0 && actors.num<100000 && (actors.data || actors.num==0);
+    for(int i=0;ok && i<actors.num;i++) {
+        auto actor=At<uint32_t>(actors.data,i*4);
+        if(!engine::IsLive(actor)) continue;
+        auto klass=At<uint32_t>(actor,0xC);
+        auto path=PathOf(klass);
+        if(path.rfind("/Game/Building/ActorBlueprints/Player/",0)!=0) continue;
+        if(path.size()>420 || path.size()<2 || path.compare(path.size()-2,2,"_C") || path.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_./-")!=std::string::npos) {ok=false;break;}
+        auto placed=reflected::Boolean(klass,"bPlayerPlaced",0x2000);
+        auto mirrored=reflected::Boolean(klass,"bMirrored",0x2000);
+        auto destroyed=reflected::Boolean(klass,"bDestroyed",0x2000);
+        if(!placed || !mirrored) {ok=false;break;}
+        if(!reflected::Get(placed,actor) || (destroyed && reflected::Get(destroyed,actor))) continue;
+        Loadout::Build e;e.region=OutpostNumber();e.path=path;e.mirror=reflected::Get(mirrored,actor)?1:0;
+        if(!engine::Location(actor,e.pos)) {ok=false;break;}
+        engine::ProcessEvent(actor,rot,e.rot);
+        for(float x:e.pos) if(!std::isfinite(x) || std::fabs(x)>2000000) ok=false;
+        for(float x:e.rot) if(!std::isfinite(x) || std::fabs(x)>3600) ok=false;
+        if(builds.size()>=1024) {ok=false;break;}
+        builds.push_back(e);
+    }
+    engine::Free(reinterpret_cast<void*>(actors.data));
+    return ok;
+}
+static bool SameBuild(const Loadout::Build& a,const Loadout::Build& b) {
+    if(a.path!=b.path || a.mirror!=b.mirror) return false;
+    for(int i=0;i<3;i++) if(std::fabs(a.pos[i]-b.pos[i])>5 || std::fabs(std::remainder(a.rot[i]-b.rot[i],360.0f))>2) return false;
+    return true;
+}
+void RestoreOutpostBuilds(uintptr_t pc) {
+    if(!game::Outpost() || net::IsClient() || pc!=engine::LocalPlayerController() || !engine::IsLive(pc) || At<uint8_t>(pc,0xC8)!=3 || g_buildRestoreState>=2) return;
+    if(!g_buildRestoreState) {
+        Loadout lobby;
+        if(!Get(pc,lobby)) return;
+        if(!lobby.buildSchema) {g_buildRestoreState=3;LOG("outpost builds: missing or invalid backend schema; layout save disabled");return;}
+        for(auto& e:lobby.builds) if(e.region==OutpostNumber()) g_buildRestore.push_back(e);
+        std::stable_sort(g_buildRestore.begin(),g_buildRestore.end(),[](const auto& a,const auto& b){return a.pos[2]<b.pos[2];});
+        g_buildRestoreState=1;
+        LOG("outpost builds: restoring %zu player structures",g_buildRestore.size());
+    }
+    if(g_buildRestoreIndex<g_buildRestore.size()) {
+        auto create=engine::FindFunction("/Script/FortniteGame.FortPlayerController.ServerCreateBuildingActor");
+        std::vector<Loadout::Build> existing;
+        if(!create || !CollectOutpostBuilds(existing)) {g_buildRestoreState=3;LOG("outpost builds: actor query failed; retaining saved layout");return;}
+        // Bounded batches avoid blocking the game thread while classes are loaded.
+        for(int batch=0;batch<12 && g_buildRestoreIndex<g_buildRestore.size();batch++,g_buildRestoreIndex++) {
+            const auto& e=g_buildRestore[g_buildRestoreIndex];
+            if(std::any_of(existing.begin(),existing.end(),[&](const auto& x){return SameBuild(e,x);})) continue;
+            auto cls=engine::Load(std::wstring(e.path.begin(),e.path.end()));
+            if(!engine::IsChildOf(cls,"BuildingSMActor")) {g_buildRestoreState=3;LOG("outpost builds: class not found %s; retaining prior layout",e.path.c_str());return;}
+            struct {uintptr_t buildingClass;int32_t previousLevel,upgradeLevel;float location[3],rotation[3];bool mirrored;uint8_t pad[3];} p{};
+            p.buildingClass=cls;std::copy(e.pos,e.pos+3,p.location);std::copy(e.rot,e.rot+3,p.rotation);p.mirrored=e.mirror!=0;
+            auto& freeBits=At<uint8_t>(pc,0x8D0);bool wasFree=(freeBits&2)!=0;freeBits|=2;
+            engine::ProcessEvent(pc,create,&p);
+            if(!wasFree) freeBits&=static_cast<uint8_t>(~2);
+        }
+        g_buildVerifyAt=GetTickCount64()+2000;
+        return;
+    }
+    if(GetTickCount64()<g_buildVerifyAt) return;
+    std::vector<Loadout::Build> actual;
+    if(!CollectOutpostBuilds(actual)) {g_buildRestoreState=3;LOG("outpost builds: could not verify restored layout; retaining prior save");return;}
+    for(auto& e:g_buildRestore) if(std::none_of(actual.begin(),actual.end(),[&](const auto& x){return SameBuild(e,x);})) {
+        g_buildRestoreState=3;LOG("outpost builds: native placement rejected %s at %.0f %.0f %.0f; preserving prior save",e.path.c_str(),e.pos[0],e.pos[1],e.pos[2]);return;
+    }
+    g_buildRestoreState=2;
+    LOG("outpost builds: layout ready (%zu matched)",g_buildRestore.size());
+}
+static void AppendOutpostBuilds(uintptr_t pc,std::string& json) {
+    if(!game::Outpost() || pc!=engine::LocalPlayerController() || net::IsClient() || g_buildRestoreState!=2) return;
+    auto zone=backend::ZoneInstanceId();auto theater=backend::JsonField(zone,"theaterId"),mission=backend::JsonField(zone,"theaterMissionId");
+    if(theater.empty() || mission.empty()) return;
+    std::vector<Loadout::Build> builds;
+    if(!CollectOutpostBuilds(builds)) {LOG("outpost builds: snapshot failed; previous layout preserved");return;}
+    std::ostringstream s;s.imbue(std::locale::classic());s<<std::setprecision(9);
+    s<<",\"outpostBuilds\":{\"outpost\":"<<OutpostNumber()<<",\"theaterId\":\""<<theater<<"\",\"missionGuid\":\""<<mission<<"\",\"pieces\":[";
+    for(size_t i=0;i<builds.size();i++) {
+        auto& e=builds[i];if(i)s<<',';
+        s<<"{\"path\":\""<<e.path<<"\",\"position\":["<<e.pos[0]<<','<<e.pos[1]<<','<<e.pos[2]<<"],\"rotation\":["<<e.rot[0]<<','<<e.rot[1]<<','<<e.rot[2]<<"],\"mirrored\":"<<(e.mirror?"true":"false")<<'}';
+    }
+    s<<"]}}";json.pop_back();json+=s.str();
+    LOG("outpost builds: saving %zu player structures",builds.size());
+}
+
 void Save(uintptr_t pc, bool autosave) {
     if (game::Tutorial()) {  // the tutorial's inventory isn't the player's: the real backpack and materials stay as they are
         if (!autosave) LOG("loadout: the tutorial's inventory is not saved");
@@ -675,6 +791,7 @@ void Save(uintptr_t pc, bool autosave) {
         changed++;
     }
     std::string json = "{\"accountId\":\"" + account + "\",\"backpack\":[" + backpack + "],\"materials\":[" + materials + "]}";
+    AppendOutpostBuilds(pc,json);
     LOG("loadout: %s the backpack (%d item(s):%s) and %d material change(s)", autosave ? "autosaving" : "saving", carried,
         names.c_str(), changed);
     backend::Post(L"/fortnite/api/game/v2/ot65/zone/leave", json, [autosave](int status, const std::string& body) {
