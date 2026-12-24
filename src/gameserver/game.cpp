@@ -436,7 +436,10 @@ void Advance(ULONGLONG now) {
         if (g_on.director && !director::Ready()) LOG("game: starting the mission without a ready AI director");
         std::wstring chosen = lobby::MissionInfo();  // the Play tab's mission, else Close the Gate
         LoadMission(chosen.empty() ? std::wstring(kDefaultMission) : chosen);
-        if (Outpost()) objectives::LinkOutpost();
+        if (Outpost()) {
+            objectives::LinkOutpost();
+            loadout::RestoreOutpostBuilds(engine::LocalPlayerController());
+        }
         lobby::ForgetMission();
         // The husks outside the objective too, now that their spawn queries have a navmesh.
         if (g_on.director && director::Ready() && !Tutorial() && !Outpost()) {
@@ -454,6 +457,7 @@ void Advance(ULONGLONG now) {
     static ULONGLONG nextOutpostCheck = 0;
     if (g_zone.missionLoaded && Outpost() && now >= nextOutpostCheck) {
         nextOutpostCheck = now + 1000;
+        loadout::RestoreOutpostBuilds(engine::LocalPlayerController());
         objectives::OutpostTick();
     }
     Mark("the outpost");
