@@ -8,7 +8,7 @@
 namespace game {
 struct Switches {
     bool zone = true, player = true, atlas = true, objectives = true, director = true, autostart = true;
-    bool ui = true, cheats = true;
+    bool ui = true;
     bool endzone = true, results = true;  // the end of the zone; its results screen (off: countdown and return only)
     bool inventory = true;                // crafting from schematics
     bool host = true;                     // co-op: the zone listens for other players once its mission is loaded
@@ -16,7 +16,7 @@ struct Switches {
 };
 extern Switches g_on;
 // The tutorial (the onboarding fort, "help Ramirez"): a single-player zone that starts from nothing. The player gets
-// the harvest tool, building pieces and the edit tool only (no kit, backpack, profile materials or cheats), nothing is
+// the harvest tool, building pieces and the edit tool only (no kit, backpack or profile materials), nothing is
 // saved from it (the real backpack stays as it was), no co-op, no roaming husks or chest guardians (it scripts its own).
 bool Tutorial();
 // An outpost (the storm shield bases): no roaming husks or chest guardians either; its defenses bring their own waves.
@@ -167,7 +167,7 @@ void Reset();
 void Forget(uintptr_t pc);  // a joined player left: their controller's "kit given" mark goes
 bool Setup(uintptr_t pc, uintptr_t pawn);
 void ClientCheats(uintptr_t pc);
-void ListItems();                 // `items`: this copy's player's inventory, held weapon's clip, cheat flags  // a joined player's copy: the host's cheats on its own controller too (every tick)
+void ListItems();                 // `items`: this copy's player's inventory and held weapon's clip
 bool ReleaseStasis(uintptr_t pawn);  // true if the pawn was in stasis
 void OnPickup(uintptr_t effect);
 void OnExecuteItem(uintptr_t pc, const void* guid);
