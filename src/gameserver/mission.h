@@ -179,6 +179,10 @@ void ApplyHero(uintptr_t pc, uintptr_t pawn);  // dresses the pawn as the player
 void FixEffectMeshes(uintptr_t pawn);          // re-masters the weapon effect overlays (cheap; every tick)
 int UiState();                                                // UI manager CurrentState (0 Invalid, 6 InGame), -1 none
 int RemoveItems(uintptr_t pc, uintptr_t definition, int count);  // returns how many were removed
+std::string BuildingMaterialName(uintptr_t buildingClass);
+bool BuildingMaterialsFree(uintptr_t pc);
+bool CanBuildWithMaterials(uintptr_t pc, uintptr_t buildingClass);
+bool ChargeBuildingMaterials(uintptr_t pc, uintptr_t buildingClass);
 // Adds `count` of an item definition to the world inventory (quickbar 0 primary, 1 secondary, -1 inventory only).
 uintptr_t GiveItem(uintptr_t pc, uintptr_t definition, int count, int quickbar, int slot, bool refresh = true);
 uintptr_t Receive(uintptr_t pc, uintptr_t definition, int count);  // like a pickup: a weapon takes the next free slot

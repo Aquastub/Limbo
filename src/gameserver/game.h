@@ -18,8 +18,10 @@ void Install();  // at startup, before any zone loads
 
 // ProcessEvent calls the mission code reacts to are recognised once per UFunction, by path (0 = none).
 int EventFor(const std::string& functionPath);
-// Both run on the game thread from the ProcessEvent hook, without the tracer's lock, before the original call.
+// ProcessEvent lifecycle hooks run on the game thread around the original RPC.
+void BeforeEvent(int event, uintptr_t object, void* params);
 void OnEvent(int event, uintptr_t object, void* params);
+void AfterEvent(int event, uintptr_t object, void* params);
 void Tick();
 
 // Commands from command.txt (run under the tracer's lock); true if `cmd` was one of the mission commands.
