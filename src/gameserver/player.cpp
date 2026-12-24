@@ -113,18 +113,17 @@ struct KitItem {
     int count;
     int quickbar;  // 0 primary, 1 secondary (building), -1 inventory only
     int slot;
-    bool material;  // left out when the profile's materials came from the backend
     bool starter;   // left out when the player brings a backpack from the last zone
 };
 const KitItem kKit[] = {
     { L"/Game/Weapons/WeaponItemData/Melee/Melee_Impact_Pickaxe_T01.Melee_Impact_Pickaxe_T01", 1, 0, 0 },
-    { L"/Game/Weapons/WeaponItemData/Assault/Assault_Auto_T02.Assault_Auto_T02", 1, 0, 1, false, true },
+    { L"/Game/Weapons/WeaponItemData/Assault/Assault_Auto_T02.Assault_Auto_T02", 1, 0, 1, true },
     { L"/Game/Items/Weapons/BuildingTools/BuildingItemData_Wall.BuildingItemData_Wall", 1, 1, 0 },
     { L"/Game/Items/Weapons/BuildingTools/BuildingItemData_Floor.BuildingItemData_Floor", 1, 1, 1 },
     { L"/Game/Items/Weapons/BuildingTools/BuildingItemData_Stair_W.BuildingItemData_Stair_W", 1, 1, 2 },
     { L"/Game/Items/Weapons/BuildingTools/BuildingItemData_RoofS.BuildingItemData_RoofS", 1, 1, 3 },
     { L"/Game/Items/Weapons/BuildingTools/EditTool.EditTool", 1, -1, 0 },
-    { L"/Game/Weapons/AmmoItemData/AmmoDataBulletsMedium.AmmoDataBulletsMedium", 30, -1, 0, false, true },
+    { L"/Game/Weapons/AmmoItemData/AmmoDataBulletsMedium.AmmoDataBulletsMedium", 30, -1, 0, true },
 };
 
 
@@ -552,12 +551,12 @@ bool Setup(uintptr_t pc, uintptr_t pawn) {
     if (firstSetup) {  // the kit once per controller, not again for a respawned pawn
         g_setUp.insert(pc);
         bool tutorial = game::Tutorial();  // starts from nothing: the harvest tool, building pieces, the edit tool
-        bool materials = !tutorial && loadout::GiveMaterials(pc);
+        if (!tutorial) loadout::GiveMaterials(pc);
         bool backpack = !tutorial && loadout::GiveBackpack(pc);
         if (game::Outpost()) loadout::GiveOutpostStructures(pc);
         for (const KitItem& kit : kKit) {
-            if ((kit.material && materials) || (kit.starter && backpack)) continue;
-            if (tutorial && (kit.material || kit.starter)) continue;
+            if (kit.starter && backpack) continue;
+            if (tutorial && kit.starter) continue;
             uintptr_t definition = engine::Load(kit.path);
             // The first primary slot is the pickaxe: the lobby hero's harvest weapon when the backend told us.
             if (kit.quickbar == 0 && kit.slot == 0) {
