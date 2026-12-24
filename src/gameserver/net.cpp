@@ -879,7 +879,6 @@ void AdvanceClient(ULONGLONG now) {
     if (client) {
         clientWorld = world;
         endzone::ClientCheck();
-        player::ClientCheats(engine::LocalPlayerController());
     }
     if (now < next || !client) return;
     next = now + kClientFlushMs;
