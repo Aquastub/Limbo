@@ -18,6 +18,8 @@ namespace loadout {
 
 using engine::At;
 
+int OutpostNumber();  // defined with the Outpost upgrade helpers below
+
 namespace {
 // The server would have applied the player's hero from their profile; in this client only the outfit part survives
 // (ApplyHero). The hero chosen in the lobby comes from the backend's loadout route instead: its type and gender, the
