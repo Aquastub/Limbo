@@ -17,13 +17,7 @@ namespace {
 // quickbars, K2_GiveItemToPlayer is a stub, ServerExecuteInventoryItem's implementation is 'ret 10h' (nothing ever
 // equips), and picked-up items never reach the inventory. The working pieces (item instances, QuickBars
 // ServerAddItemInternal, the OnRep and local-update functions, AFortPawn::EquipWeaponDefinition) are used instead.
-constexpr int PcQuickBars = 0x9B8, PcWorldInventory = 0xA24, PcBackpackSize = 0xB90;
-constexpr int PcBuildFreeBits = 0x8D0;     // bit 1 bBuildFree
-constexpr int PcInfiniteAmmoBits = 0xB88;  // bit 0 bInfiniteAmmo
-// Stamina: the zone pawn's MaxStamina is held by an effect aggregator at base 0 plus a +5 bonus (the server's hero stat
-// setup that would give the real base is compiled out), so writes to the attribute snap back and sprint stays empty.
-// FortCheatManager.ToggleInfiniteStamina's flag (bit 7 of the dword at +0x70) is set instead, with the other cheats.
-constexpr int PcCheatManager = 0x2F0, CheatManagerFlags = 0x70, CheatInfiniteStamina = 0x80;
+constexpr int PcQuickBars = 0x9B8, PcWorldInventory = 0xA24;
 // The same aggregators hold the movement speeds: plain writes last only until the next effect touches the attribute
 // (a hero perk's sprint bonus recomputed SprintSpeed from base 0: the player stood still while sprinting). Base values
 // go in through FActiveGameplayEffectsContainer::ApplyModToAttribute(const FGameplayAttribute&, op, magnitude, ModData),
@@ -130,24 +124,12 @@ const KitItem kKit[] = {
     { L"/Game/Items/Weapons/BuildingTools/BuildingItemData_Stair_W.BuildingItemData_Stair_W", 1, 1, 2 },
     { L"/Game/Items/Weapons/BuildingTools/BuildingItemData_RoofS.BuildingItemData_RoofS", 1, 1, 3 },
     { L"/Game/Items/Weapons/BuildingTools/EditTool.EditTool", 1, -1, 0 },
-    { L"/Game/Weapons/AmmoItemData/AmmoDataBulletsMedium.AmmoDataBulletsMedium", 500, -1, 0, false, true },
+    { L"/Game/Weapons/AmmoItemData/AmmoDataBulletsMedium.AmmoDataBulletsMedium", 30, -1, 0, false, true },
     { L"/Game/Loot/ResourcePickups/WoodItemData.WoodItemData", 500, -1, 0, true },
     { L"/Game/Loot/ResourcePickups/StoneItemData.StoneItemData", 500, -1, 0, true },
     { L"/Game/Loot/ResourcePickups/MetalItemData.MetalItemData", 500, -1, 0, true },
 };
-constexpr wchar_t kBluGlo[] = L"/Game/Missions/Secondary/BluGlo/BluGloWorldItemData.BluGloWorldItemData";
-constexpr int kBluGloCount = 100;  // cheats: the Gate's BluGlo deposits without harvesting first
-// Cheats: infinite ammo uses none up, but a reload still stops when the inventory holds none of the weapon's ammo: a
-// shotgun's shell-by-shell reload loaded the one shell the cheat gave and stopped (crafted or brought, it held 1). Every
-// kind the weapons use is topped up to kAmmoTopUp.
-const wchar_t* const kAmmo[] = {
-    L"/Game/Weapons/AmmoItemData/AmmoDataBulletsLight.AmmoDataBulletsLight",
-    L"/Game/Weapons/AmmoItemData/AmmoDataBulletsMedium.AmmoDataBulletsMedium",
-    L"/Game/Weapons/AmmoItemData/AmmoDataBulletsHeavy.AmmoDataBulletsHeavy",
-    L"/Game/Weapons/AmmoItemData/AmmoDataShells.AmmoDataShells",
-    L"/Game/Weapons/AmmoItemData/AmmoDataEnergyCell.AmmoDataEnergyCell",
-};
-constexpr int kAmmoTopUp = 500;
+
 
 // Per controller: every player in the zone is set up (co-op: the host's and the joined players').
 std::set<uintptr_t> g_setUp;            // the controllers whose kit went in (not again for a respawned pawn)
@@ -524,22 +506,8 @@ void ListItems() {
     for (const HeldItem& item : held) LOG("  %s x%d%s", engine::Name(item.definition).c_str(), item.count,
                                           item.slot >= 0 ? (", slot " + std::to_string(item.slot + 1)).c_str() : "");
     uintptr_t weapon = pawn && currentWeapon >= 0 ? At<uint32_t>(pawn, currentWeapon) : 0;
-    LOG("player: %zu item(s); holding %s%s; infinite ammo %d, free building %d", held.size(), engine::Name(weapon).c_str(),
-        weapon && ammoCount >= 0 ? (" (clip " + std::to_string(At<int32_t>(weapon, ammoCount)) + ")").c_str() : "",
-        At<uint8_t>(pc, PcInfiniteAmmoBits) & 1, (At<uint8_t>(pc, PcBuildFreeBits) >> 1) & 1);
-}
-
-// A joined player's own copy: the cheats the host gives every player (infinite ammo, free building, infinite stamina)
-// are flags on the host's copy of their controller, but the client predicts its own shots, builds and sprint: its clip
-// ran dry and the gun stopped (the ammo shown went to 0). The same flags on this copy's own controller, every tick
-// while joined (a respawn or a new zone brings a new one).
-void ClientCheats(uintptr_t pc) {
-    if (!game::g_on.cheats || !engine::IsLive(pc) || !engine::IsA(pc, "FortPlayerController")) return;
-    bool was = At<uint8_t>(pc, PcInfiniteAmmoBits) & 1;
-    At<uint8_t>(pc, PcBuildFreeBits) |= 2;
-    At<uint8_t>(pc, PcInfiniteAmmoBits) |= 1;
-    if (uintptr_t cheats = At<uint32_t>(pc, PcCheatManager)) At<uint32_t>(cheats, CheatManagerFlags) |= CheatInfiniteStamina;
-    if (!was) LOG("player: infinite ammo, free building and infinite stamina on this joined player's own controller too");
+    LOG("player: %zu item(s); holding %s%s", held.size(), engine::Name(weapon).c_str(),
+        weapon && ammoCount >= 0 ? (" (clip " + std::to_string(At<int32_t>(weapon, ammoCount)) + ")").c_str() : "");
 }
 
 void Reset() {
@@ -568,7 +536,6 @@ bool Setup(uintptr_t pc, uintptr_t pawn) {
         LOG("player: no inventory or quickbars; stopping");
         return false;
     }
-    At<int32_t>(pc, PcBackpackSize) = 999;
     // How long each part takes, for the one line logged at the end (the setup is one tick of the game thread).
     LARGE_INTEGER frequency, mark;
     QueryPerformanceFrequency(&frequency);
@@ -601,21 +568,8 @@ bool Setup(uintptr_t pc, uintptr_t pawn) {
             }
             if (definition) AddItem(pc, definition, kit.count, kit.quickbar, kit.slot);
         }
-        if (game::g_on.cheats && !tutorial) {
-            if (uintptr_t bluGlo = engine::Load(kBluGlo)) AddItem(pc, bluGlo, kBluGloCount, -1, 0);
-            for (const wchar_t* path : kAmmo) {
-                uintptr_t ammo = engine::Load(path);
-                int have = ammo ? CountItems(pc, ammo) : kAmmoTopUp;
-                if (have < kAmmoTopUp) AddItem(pc, ammo, kAmmoTopUp - have, -1, 0);
-            }
-            At<uint8_t>(pc, PcBuildFreeBits) |= 2;
-            At<uint8_t>(pc, PcInfiniteAmmoBits) |= 1;
-            if (uintptr_t cheats = At<uint32_t>(pc, PcCheatManager)) At<uint32_t>(cheats, CheatManagerFlags) |= CheatInfiniteStamina;
-        }
         engine::TArray& instances = At<engine::TArray>(inventory, InventoryInstances);
-        LOG("player: the inventory has %d items%s", instances.num,
-            tutorial ? " (the tutorial: from nothing)"
-                     : game::g_on.cheats ? " (with 100 BluGlo, every kind of ammo, free building, infinite ammo and stamina)" : "");
+        LOG("player: the inventory has %d items%s", instances.num, tutorial ? " (the tutorial: from nothing)" : "");
     }
     // bHasInitializedWorldInventory stays false on purpose: the world manager would start saving profiles to MCP.
     part("inventory");
