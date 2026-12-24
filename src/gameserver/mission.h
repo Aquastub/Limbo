@@ -125,6 +125,7 @@ void Save(uintptr_t pc, bool autosave = false);  // the backpack and the materia
 void AutoSave(uintptr_t pc, uint64_t now);     // every minute in a zone (closing the game never saves)
 void Grant(uintptr_t pc, uintptr_t pawn, bool items);  // the unlocked trait kits (and their items on the first setup)
 void GiveOutpostStructures(uintptr_t pc);       // in an outpost: its structures at their saved levels
+void RestoreOutpostBuilds(uintptr_t pc);       // restore and verify the saved player-built layout
 // An outpost structure upgraded here: the new level is kept (the backend), and the account items it cost are paid there.
 void SaveStructure(uintptr_t pc, uintptr_t structure, int level, const std::vector<std::pair<std::string, int>>& accountItems);
 void GiveLobbyGadget(const std::string& name);  // `gadget <G_Name>`: a gadget as if picked in the lobby (tests)
