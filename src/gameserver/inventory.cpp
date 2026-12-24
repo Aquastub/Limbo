@@ -22,11 +22,9 @@ constexpr uint32_t kCraftEntry = 0x02735204, kCraftStub = 0x015AE2C0;
 // the items out and toss them as a pickup.
 constexpr uint32_t kZoneControllerVtable = 0x027CEF2C, kOutpostControllerVtable = 0x027D1A94;
 constexpr uint32_t kDropSlot = 486, kDropStub = 0x01F6E470;
-// A joined player's craft: the implementation looks the item id up in that player's profile (0084FE60, thiscall with the
-// FString by value), but the host has only its own player's profile, so nothing was found and nothing made. The lookup
-// is wrapped: a joined player's id is named by their loadout from the backend (their profile's schematics), and the
-// host's own schematic item of that name stands in for it (every account has every schematic); without one, the recipe
-// is made here directly.
+// A joined player's craft: the host has only its own player's profile, so the joined player's schematic item id is
+// resolved against that player's own loadout (the backend sends only schematics they own). A matching host item is
+// reused when present; otherwise the owned recipe is crafted directly.
 constexpr uint32_t kFindProfileItemCall = 0x00871B3D, kFindProfileItem = 0x0084FE60;
 constexpr int VtGetItemDefinition = 0x174;  // UFortItem
 constexpr int SchematicRequirements = 0x43C, SchematicResult = 0x448, SchematicQuantity = 0x44C;  // UFortSchematicItemDefinition
