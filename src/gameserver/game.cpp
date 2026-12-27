@@ -719,6 +719,12 @@ void AfterEvent(int event,uintptr_t object,uintptr_t function,void* params) {
 void OnEvent(int event, uintptr_t object, void* params) {
     if(event==kLegacyHudDraw||event==kGround57)return;
     if (event == kWorldTick) {  // dozens per frame: kept lock-free while there is nothing to do
+        // The return state machine and frontend-loading barrier must keep running across travel.
+        // Previously this hook returned on a world change / active transition without ever
+        // advancing endzone::OnWorldTick or observing the frontend barrier, leaving the client
+        // permanently behind the loading screen.
+        endzone::ObserveReturnLoading(true);
+        endzone::OnWorldTick();
         if(g_zone.world!=engine::World())return;
         if(endzone::Transitioning()&&!net::IsClient())return;
         net::OnWorldTick();
