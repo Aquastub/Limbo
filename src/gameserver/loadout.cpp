@@ -1043,8 +1043,6 @@ void Save(uintptr_t pc, bool autosave, const std::string& deathHeroId, bool void
 }
 
 bool PermadeathReady55(uintptr_t pc,bool voidDeath) {
-    Loadout loaded;
-    return enginbool PermadeathReady55(uintptr_t pc,bool voidDeath) {
     // Normal is the only supported OT6.5 difficulty. Never arm the old
     // one-life/void-death interception path, even for stale backend data.
     (void)pc;
@@ -1057,7 +1055,10 @@ void OnHeroDeath(uintptr_t pc,const float* deathAt,bool voidDeath) {
     (void)deathAt;
     (void)voidDeath;
     Save(pc,false);
-} if (!next || now < next) {
+}
+
+void AutoSave(uintptr_t pc, uint64_t now) {
+    if (!next || now < next) {
         if (!next) next = now + kAutoSaveMs;
         return;
     }
