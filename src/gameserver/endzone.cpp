@@ -428,7 +428,7 @@ void ArmVoid56(uintptr_t pc,uintptr_t pawn,const float* ground){
     if(!game::g_on.endzone||!IsZone()||game::Tutorial()||net::IsClient()||g_state.playerDied||g_state.stage!=kIdle||g_state.endAt||g_state.leaveRequested||!game::DeathReady(pawn))return;
     if(g_state.voidWorld56!=engine::World()||g_state.voidPawn56!=pawn){
         if(!engine::IsLive(pc)||!engine::IsLive(pawn)||!engine::IsA(pawn,"FortPlayerPawn")||!net::JoinedControllers().empty())return;
-        if(!loadout::PermadeathReady55(pc,true)){static ULONGLONG next=0;auto now=GetTickCount64();if(now>=next){next=now+5000;LOG("void56: released pawn, but validated permadeath loadout unavailable");}return;}
+        if(!loadout::PermadeathReady55(pc,true)) return;  // Normal-only: let native death/respawn handle void falls.
         g_state.voidWorld56=engine::World();g_state.voidState56=engine::GameState();g_state.voidController56=pc;g_state.voidPawn56=pawn;g_state.voidGround56=false;
         g_state.voidIndex57=mem::ReadOr<int32_t>(pawn+ue::obj::Index,-1);g_state.voidSerial57=ObjectSerial57(pawn);
         g_state.voidName57=mem::ReadOr<int32_t>(pawn+ue::obj::Name);g_state.voidNumber57=mem::ReadOr<int32_t>(pawn+ue::obj::NameNumber);
