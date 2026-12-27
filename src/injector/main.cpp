@@ -5,12 +5,34 @@
 #include <tlhelp32.h>
 #include <algorithm>
 #include <cstdio>
+#include <cstdarg>
 #include <cwctype>
 #include <string>
 #include <vector>
 
 static const wchar_t* kProcessName = L"FortniteClient-Win64-Shipping.exe";
 static const wchar_t* kRequiredPathPart = L"\\Fortnite (2252016-3240987)\\";
+
+static FILE* g_log = nullptr;
+
+static void Log(const wchar_t* fmt, ...) {
+    SYSTEMTIME now{};
+    GetLocalTime(&now);
+    fLog(stdout, L"[%04u-%02u-%02u %02u:%02u:%02u.%03u] ", now.wYear, now.wMonth, now.wDay,
+             now.wHour, now.wMinute, now.wSecond, now.wMilliseconds);
+    va_list args;
+    va_start(args, fmt);
+    vfLog(stdout, fmt, args);
+    va_end(args);
+    if (g_log) {
+        fLog(g_log, L"[%04u-%02u-%02u %02u:%02u:%02u.%03u] ", now.wYear, now.wMonth, now.wDay,
+                 now.wHour, now.wMinute, now.wSecond, now.wMilliseconds);
+        va_start(args, fmt);
+        vfLog(g_log, fmt, args);
+        va_end(args);
+        fflush(g_log);
+    }
+}
 
 static std::wstring ProcessImagePath(HANDLE process) {
     wchar_t path[MAX_PATH * 2];
@@ -34,21 +56,24 @@ static std::vector<DWORD> FindCandidates() {
 static bool Inject(DWORD pid, const std::wstring& dllPath) {
     HANDLE process = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION |
                                  PROCESS_VM_WRITE | PROCESS_VM_READ, FALSE, pid);
-    if (!process) { wprintf(L"  OpenProcess failed (%lu)\n", GetLastError()); return false; }
+    if (!process) { Log(L"  OpenProcess failed (%lu)\n", GetLastError()); return false; }
 
+    Log(L"checking candidate pid %lu\n", pid);
     std::wstring image = ProcessImagePath(process);
+    Log(L"candidate executable: %s\n", image.empty() ? L"<unavailable>" : image.c_str());
     BOOL wow64 = FALSE;
     IsWow64Process(process, &wow64);
     if (image.find(kRequiredPathPart) == std::wstring::npos || !wow64) {
-        wprintf(L"  skipping pid %lu (not the 32-bit OT6.5 client): %s\n", pid, image.c_str());
+        Log(L"  skipping pid %lu (not the 32-bit OT6.5 client): %s\n", pid, image.c_str());
         CloseHandle(process);
         return false;
     }
 
+    Log(L"existing target checks passed for pid %lu; starting the configured DLL load operation\n", pid);
     size_t bytes = (dllPath.size() + 1) * sizeof(wchar_t);
     void* remote = VirtualAllocEx(process, nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (!remote || !WriteProcessMemory(process, remote, dllPath.c_str(), bytes, nullptr)) {
-        wprintf(L"  writing DLL path failed (%lu)\n", GetLastError());
+        Log(L"  writing DLL path failed (%lu)\n", GetLastError());
         CloseHandle(process);
         return false;
     }
@@ -57,7 +82,7 @@ static bool Inject(DWORD pid, const std::wstring& dllPath) {
     auto loadLibrary = reinterpret_cast<LPTHREAD_START_ROUTINE>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW"));
     HANDLE thread = CreateRemoteThread(process, nullptr, 0, loadLibrary, remote, 0, nullptr);
     if (!thread) {
-        wprintf(L"  CreateRemoteThread failed (%lu)\n", GetLastError());
+        Log(L"  CreateRemoteThread failed (%lu)\n", GetLastError());
         VirtualFreeEx(process, remote, 0, MEM_RELEASE);
         CloseHandle(process);
         return false;
@@ -70,14 +95,20 @@ static bool Inject(DWORD pid, const std::wstring& dllPath) {
     VirtualFreeEx(process, remote, 0, MEM_RELEASE);
     CloseHandle(process);
 
-    if (!moduleBase) { wprintf(L"  LoadLibraryW returned NULL (DLL failed to load)\n"); return false; }
-    wprintf(L"  injected into pid %lu, module at 0x%08lX\n", pid, moduleBase);
+    if (!moduleBase) { Log(L"  LoadLibraryW returned NULL (DLL failed to load)\n"); return false; }
+    Log(L"  injected into pid %lu, module at 0x%08lX\n", pid, moduleBase);
     return true;
 }
 
 int wmain(int argc, wchar_t** argv) {
     wchar_t self[MAX_PATH];
     GetModuleFileNameW(nullptr, self, MAX_PATH);
+    std::wstring logPath = self;
+    logPath = logPath.substr(0, logPath.find_last_of(L'\\') + 1) + L"injector.log";
+    g_log = _wfopen(logPath.c_str(), L"a");
+    Log(L"=== injector session started; pid %lu ===\n", GetCurrentProcessId());
+    Log(L"injector path: %s\n", self);
+    Log(L"log path: %s\n", logPath.c_str());
     std::wstring dll = self;
     dll = dll.substr(0, dll.find_last_of(L'\\') + 1) + L"gameserver.dll";
     DWORD onlyPid = 0;  // --pid <n>: just that process (co-op tests run several copies)
@@ -88,8 +119,9 @@ int wmain(int argc, wchar_t** argv) {
         else dll = argv[i];
     }
 
+    Log(L"configured DLL path: %s\n", dll.c_str());
     if (GetFileAttributesW(dll.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        wprintf(L"DLL not found: %s\n", dll.c_str());
+        Log(L"DLL not found: %s\n", dll.c_str());
         return 1;
     }
 
@@ -97,24 +129,26 @@ int wmain(int argc, wchar_t** argv) {
     // appears (the DLL waits for the engine by itself), before the game logs in.
     if (waitSeconds && !onlyPid) {
         std::vector<DWORD> before = FindCandidates();
-        wprintf(L"Waiting for %s to start...\n", kProcessName);
+        Log(L"Waiting for %s to start...\n", kProcessName);
         for (DWORD waited = 0; !onlyPid && waited < waitSeconds * 1000; waited += 250) {
             for (DWORD pid : FindCandidates())
                 if (std::find(before.begin(), before.end(), pid) == before.end()) onlyPid = pid;
             if (!onlyPid) Sleep(250);
         }
-        if (!onlyPid) { wprintf(L"The game didn't start within %lu s.\n", waitSeconds); return 1; }
+        if (!onlyPid) { Log(L"The game didn't start within %lu s.\n", waitSeconds); return 1; }
         Sleep(1000);
     }
 
     std::vector<DWORD> pids = FindCandidates();
-    if (pids.empty()) { wprintf(L"No %s running.\n", kProcessName); return 1; }
+    if (pids.empty()) { Log(L"No %s running.\n", kProcessName); if (g_log) fclose(g_log); return 1; }
 
     int injected = 0;
     for (DWORD pid : pids) {
         if (onlyPid && pid != onlyPid) continue;
-        wprintf(L"Found %s (pid %lu)\n", kProcessName, pid);
+        Log(L"Found %s (pid %lu)\n", kProcessName, pid);
         if (Inject(pid, dll)) injected++;
     }
+    Log(L"session finished: %d successful DLL load(s) out of %zu candidate(s)\n", injected, pids.size());
+    if (g_log) { fflush(g_log); fclose(g_log); g_log = nullptr; }
     return injected > 0 ? 0 : 1;
 }
