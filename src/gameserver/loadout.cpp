@@ -1200,7 +1200,7 @@ void ReportDefense(uintptr_t pc,int level) {
         if(status!=200 || value.size()!=1 || value[0]<'1' || value[0]>'6') return;
         std::lock_guard<std::mutex> lock(g_lock);
         auto it=g_entries.find(account);
-        if(generation==g_generation && it!=g_entries.end()) it->second.loadout.defended[n]=std::max(it->second.loadout.defended[n],int(value[0]-'0'));
+        if(generation==g_generation && it!=g_entries.end()) it->second.loadout.defended[n]=(std::max)(it->second.loadout.defended[n],int(value[0]-'0'));
     });
 }
 void GiveOutpostStructures(uintptr_t pc) {
