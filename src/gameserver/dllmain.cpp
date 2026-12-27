@@ -66,6 +66,7 @@ static DWORD WINAPI MainThread(LPVOID) {
     g_dir = InstanceDir();
     logx::Open(g_dir + L"gameserver.log");
     LOG("gameserver.dll loaded into pid %lu", GetCurrentProcessId());
+    LOG("initialization thread started; module directory: %ls", g_dir.c_str());
 
     ue::g.exeBase = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
     LOG("exe base 0x%08X", ue::g.exeBase);
@@ -77,8 +78,10 @@ static DWORD WINAPI MainThread(LPVOID) {
 
     // Injected early (while the game starts), the engine tables come a little later: looked for again for a while.
     bool found = false;
+    LOG("engine table discovery started");
     for (int attempt = 0; attempt < 90 && !found; attempt++) {
         if (attempt) Sleep(1000);
+        if (attempt == 0 || attempt == 14 || attempt == 29 || attempt == 59) LOG("engine table discovery still waiting (attempt %d/90)", attempt + 1);
         mem::Snapshot();
         found = ue::FindNames() && ue::FindObjects();
     }
@@ -86,6 +89,7 @@ static DWORD WINAPI MainThread(LPVOID) {
         LOG("stopping: engine tables not found");
         return 0;
     }
+    LOG("engine tables found; continuing client initialization");
     dump::KnownOffsets();
 
     // Injected that early, the tables can exist before the game's own classes are registered (2277 objects): their
@@ -94,8 +98,10 @@ static DWORD WINAPI MainThread(LPVOID) {
     const char* const kLateFunctions[] = { "/Script/FortniteGame.FortMatchmakingContext.StartMatchmaking",
                                            "/Script/FortniteGame.FortKismetLibrary.GetAIDirector" };
     bool registered = false;
+    LOG("waiting for required game classes to register");
     for (int attempt = 0; attempt < 240 && !registered; attempt++) {
         if (attempt) Sleep(250);
+        if (attempt == 39 || attempt == 119 || attempt == 199) LOG("class registration still pending (%.1f s)", (attempt + 1) * 0.25);
         registered = true;
         for (const char* function : kLateFunctions) registered = registered && engine::FindFunction(function);
     }
@@ -103,9 +109,12 @@ static DWORD WINAPI MainThread(LPVOID) {
     LOG("%s (%d objects)", registered ? "the game's classes are registered" : "the game's classes still aren't all there after 60 s",
         ue::g.numObjects);
 
+    LOG("installing client compatibility hooks");
     fixes::Install();
     game::Install();
+    LOG("client compatibility hook installation returned");
     if (trace::Start(g_dir)) LOG("ready: write commands to command.txt (travel <url>, state, summary, dump)");
+    else LOG("trace command interface failed to start");
     return 0;
 }
 
