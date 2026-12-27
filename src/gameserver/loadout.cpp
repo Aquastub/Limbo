@@ -94,7 +94,7 @@ constexpr int SpecStatCurves[] = { 0x494, 0x4A0, 0x4AC, 0x4B8 };  // Vitality, O
 constexpr const char* kStatAttributes[] = { "Vitality", "Offense", "Prowess", "Defense" };
 
 struct Loadout {
-    std::string hero, permadeathHero, heroVariant;
+    std::string hero, heroVariant;
     int gender = 0;
     int voicePitch = 100;
     int level = 1;
@@ -182,7 +182,6 @@ Loadout Parse(const std::string& text, std::map<std::string, std::pair<std::stri
         else if (key == "hero") words >> lobby.hero;
         else if(key=="hero_variant")words>>lobby.heroVariant;
         else if(key=="hero_pitch"){int p=100;if(words>>p&&p>=90&&p<=110)lobby.voicePitch=p;}
-        else if (key == "permadeath_hero") words >> lobby.permadeathHero;
         else if (key == "gender") words >> lobby.gender;
         else if (key == "level") words >> lobby.level;
         else if (key == "points") for (int& points : lobby.points) words >> points;
@@ -1045,23 +1044,20 @@ void Save(uintptr_t pc, bool autosave, const std::string& deathHeroId, bool void
 
 bool PermadeathReady55(uintptr_t pc,bool voidDeath) {
     Loadout loaded;
-    return engine::IsLive(pc)&&!game::Tutorial()&&(!game::Outpost()||voidDeath)&&!net::IsClient()&&g_loadedControllers.count(pc)&&!g_failedBackpacks.count(pc)&&!g_deathReports.count(pc)&&Get(pc,loaded)&&!loaded.permadeathHero.empty()&&!backend::AccountId(pc).empty();
+    return enginbool PermadeathReady55(uintptr_t pc,bool voidDeath) {
+    // Normal is the only supported OT6.5 difficulty. Never arm the old
+    // one-life/void-death interception path, even for stale backend data.
+    (void)pc;
+    (void)voidDeath;
+    return false;
 }
 void OnHeroDeath(uintptr_t pc,const float* deathAt,bool voidDeath) {
-    Loadout loaded;
-    if(!PermadeathReady55(pc,voidDeath)||!Get(pc,loaded))return;
-    // The frontend player-state ID can be temporarily unavailable after travel.
-    player::RememberDeathAccount57(backend::AccountId(pc),loaded.permadeathHero);
-    // Register all stock while it still exists, including resources acquired since the last autosave.
-    TrackCarriedStock(pc,player::Items(pc));
-    const int dropped=player::DropDeathInventory(pc,deathAt);
-    LOG("loadout: permadeath dropped %d carried stack(s); saving resulting stock and backpack",dropped);
-    Save(pc,false,loaded.permadeathHero,voidDeath);
-}
-
-void AutoSave(uintptr_t pc, uint64_t now) {
-    uint64_t& next = g_nextAutoSave[pc];
-    if (!next || now < next) {
+    // Death is a normal mission failure/respawn. Snapshot the current inventory
+    // without dropping it or submitting a deathHeroId transaction.
+    (void)deathAt;
+    (void)voidDeath;
+    Save(pc,false);
+} if (!next || now < next) {
         if (!next) next = now + kAutoSaveMs;
         return;
     }
