@@ -1058,6 +1058,7 @@ void OnHeroDeath(uintptr_t pc,const float* deathAt,bool voidDeath) {
 }
 
 void AutoSave(uintptr_t pc, uint64_t now) {
+    static uint64_t next = 0;
     if (!next || now < next) {
         if (!next) next = now + kAutoSaveMs;
         return;
