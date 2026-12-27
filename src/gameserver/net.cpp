@@ -149,7 +149,8 @@ uintptr_t g_driver = 0, g_driverWorld = 0;  // the game net driver this DLL made
 // The zone's game net driver from its first tick, before it listens: the world doesn't use it yet (it would be a
 // listen server while it generates, which the zone's setup doesn't survive), but the engine tells it about every
 // actor destroyed, so the placed ones the zone clears as it sets up are on the record joining players get.
-uintptr_t g_recordDriver = 0, g_recordContext = 0;
+uintptr_t g_recordDriver = 0, g_recordContext = 0, g_recordWorld = 0;
+bool g_returning41=false;
 int g_port = 0;
 struct Joiner {
     uintptr_t pc;
@@ -410,14 +411,14 @@ void ForgetActor(uintptr_t driver, uintptr_t actor) {
 }
 
 void __fastcall NotifyActorDestroyed(uintptr_t driver, void*, uintptr_t actor, bool seamless) {
-    if (driver && (driver == g_driver || driver == g_recordDriver) && actor && !seamless && !At<uint32_t>(driver, DriverServerConnection) &&
+    if (!g_returning41 && driver && (driver == g_driver || driver == g_recordDriver) && actor && !seamless && !At<uint32_t>(driver, DriverServerConnection) &&
         Live(driver))
         ForgetActor(driver, actor);
     reinterpret_cast<void(__thiscall*)(uintptr_t, uintptr_t, bool)>(engine::Va(kNotifyDestroyed))(driver, actor, seamless);
 }
 
 void __fastcall TickFlush(uintptr_t driver, void*, float delta) {
-    if (driver == g_driver && !At<uint32_t>(driver, DriverServerConnection) && Live(driver)) ReplicateActors(driver);
+    if (!g_returning41 && driver == g_driver && engine::World()==g_driverWorld && !At<uint32_t>(driver, DriverServerConnection) && Live(driver)) ReplicateActors(driver);
     reinterpret_cast<void(__thiscall*)(uintptr_t, float)>(engine::Va(kTickFlush))(driver, delta);
 }
 
@@ -453,9 +454,13 @@ uintptr_t FindDriver(uintptr_t context) {
 // The record driver of a zone that never listened (the engine only shuts down the drivers a world uses): taken out of
 // the world context, if it is still the first game net driver there.
 void DropRecordDriver() {
-    uintptr_t driver = g_recordDriver, context = g_recordContext;
-    g_recordDriver = g_recordContext = 0;
-    if (!driver || driver == g_driver || !context) return;
+    uintptr_t driver = g_recordDriver, context = g_recordContext, world=g_recordWorld;
+    g_recordDriver = g_recordContext = g_recordWorld = 0;
+    // Never dereference a world-context pointer captured before travel. Only destroy
+    // a verified unused record driver while the original world still owns that context.
+    if (!driver || driver == g_driver || !context || !world || world!=engine::World() ||
+        !engine::IsLive(world) || !engine::IsLive(driver) || WorldContext(world)!=context ||
+        mem::ReadOr<uint32_t>(world+WorldNetDriver)==driver) return;
     engine::TArray& drivers = At<engine::TArray>(context, ContextNetDrivers);
     for (int32_t i = 0; drivers.data && i < drivers.num; i++) {
         uintptr_t named = At<uint32_t>(drivers.data, i * NamedDriverSize);
@@ -480,6 +485,7 @@ void Prepare() {
         engine::Va(kCreateNamedNetDriver))(gEngine, world, kNameGameNetDriver, 0, kNameGameNetDriver, 0);
     g_recordDriver = created ? FindDriver(context) : 0;
     g_recordContext = g_recordDriver ? context : 0;
+    g_recordWorld = g_recordDriver ? world : 0;
     LOG("net: %s", g_recordDriver ? "the zone's setup is recorded for joining players (its destroyed placed actors)"
                                     : "no game net driver for the zone's setup");
 }
@@ -549,6 +555,13 @@ void Announce(const std::string& account, bool closed) {
     });
 }
 
+void PrepareForReturn(){
+    g_returning41=true;
+    g_open=false;
+    DropRecordDriver(); // hosted driver is left to native engine teardown
+    // Replication scratch buffers are cleared by Reset after native teardown.
+    LOG("return41: custom network replication and destruction recording paused");
+}
 void Reset() {
     if (!g_announced.empty()) Announce(g_announced, true);  // the hosted world is gone
     g_announced.clear();
@@ -560,6 +573,7 @@ void Reset() {
     g_joiners.clear();
     g_destroyedPlaced.clear();
     g_connectionDestroys.clear();
+    g_due.clear();g_deferred.clear();g_returning41=false;
 }
 
 void Open() {
@@ -879,6 +893,7 @@ void AdvanceClient(ULONGLONG now) {
     if (client) {
         clientWorld = world;
         endzone::ClientCheck();
+        player::ClientCheats(engine::LocalPlayerController());
     }
     if (now < next || !client) return;
     next = now + kClientFlushMs;

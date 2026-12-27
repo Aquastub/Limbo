@@ -3,10 +3,12 @@
 #include "log.h"
 #include "mission.h"
 #include "trace.h"
+#include "memory.h"
 #include <windows.h>
 #include <cstring>
 #include <mutex>
 #include <set>
+#include <sstream>
 
 namespace lobby {
 
@@ -84,7 +86,7 @@ const struct {
     int outpost;
     const char* mission;
 } kTheaterOutposts[] = {
-    { "33A2311D4AE64B361CCE27BC9F313C8B", 1, "240487D1CE39E94760999521942A2B37" },
+    { "33A2311D4AE64B361CCE27BC9F313C8B", 1, "6A5026B5E31B45D5A2E3E00F65000001" },
     { "D477605B4FA48648107B649CE97FCF27", 2, "1fc8ab75-ff67-4113-8b58-8e1511aaacb9" },
     { "E6ECBD064B153234656CB4BDE6743870", 3, "df1d9601-da18-4b09-8feb-b4ac5103e030" },
     { "D9A801C5444D1C74D1B7DAB5C7C12C5B", 4, "59e67f4a-d66c-4bc6-b3de-a80610ebc072" },
@@ -111,7 +113,7 @@ constexpr ULONGLONG kJoinablePollMs = 3000;
 
 struct Lobby {
     bool active = false, started = false, launch = false, ready = false, cancel = false;
-    uintptr_t context = 0;  // the local player's FortMatchmakingContext
+    uintptr_t context = 0, world = 0;  // the local player's FortMatchmakingContext
     ULONGLONG endsAt = 0;
     int shown = -1;   // the seconds left last sent to the clock
     std::string url;  // the zone it opens
@@ -144,7 +146,47 @@ std::string g_mission, g_theater;  // the selected tile's mission and theater, f
 std::mutex g_joinableLock;
 std::set<std::string> g_joinable;  // friends with a launch screen or game to join (worker thread writes)
 ULONGLONG g_nextJoinable = 0;
+std::mutex g_regionLock;
+std::string g_regionAccount;
+int g_maxRegion = 1;
+int g_mapLevels[5][6] = {};
+bool g_mapKnown[5] = {};
+uint64_t g_nextRegionCheck = 0;
+void RefreshRegion(uint64_t now) {
+    if (!engine::IsA(engine::GameMode(), "FortGameModeFrontEnd")) return;
+    std::string account=backend::AccountId(engine::LocalPlayerController());
+    if (account.empty()) return;
+    {
+        std::lock_guard<std::mutex> guard(g_regionLock);
+        if (account!=g_regionAccount) {g_regionAccount=account;g_maxRegion=1;g_nextRegionCheck=0;memset(g_mapKnown,0,sizeof(g_mapKnown));}
+        if(now<g_nextRegionCheck) return;
+        g_nextRegionCheck=now+2000;
+    }
+    backend::Get(L"/fortnite/api/game/v2/ot65/region-access/"+std::wstring(account.begin(),account.end()),[account](int status,const std::string& body){
+        if(status!=200) return;
+        std::string value=backend::JsonField(body,"maxRegionText");
+        if(value.size()!=1||value[0]<'1'||value[0]>'4') return;
+        std::lock_guard<std::mutex> guard(g_regionLock);
+        if(account!=g_regionAccount) return;
+        g_maxRegion=value[0]-'0';
+        for(int n=1;n<=4;++n) {
+            auto field=std::string("outpost")+std::to_string(n)+"Text";
+            std::istringstream input(backend::JsonField(body,field.c_str()));
+            int levels[6]={}; bool valid=true;
+            for(int& level:levels) if(!(input>>level) || level<0 || level>100) {valid=false;break;}
+            if(valid) {memcpy(g_mapLevels[n],levels,sizeof(levels));g_mapKnown[n]=true;}
+        }
+    });
+}
+bool RegionAllowed(int n) {
+    if(n<=1) return true;
+    std::string account=backend::AccountId(engine::LocalPlayerController());
+    std::lock_guard<std::mutex> guard(g_regionLock);
+    return !account.empty() && account==g_regionAccount && n<=g_maxRegion;
+}
 
+uintptr_t g_queuedWorld=0;
+ULONGLONG g_queuedAt=0;
 std::string g_travel;     // the zone to open on the next tick (not from inside the UI's call)
 std::string g_generator;  // the mission generator for the zone being opened
 
@@ -208,6 +250,7 @@ void Tell(const std::string& host, const char* what, const std::string& account)
 
 // The outpost zone `n` (1-4) with its own mission, queued for the next tick.
 void OpenOutpost(int n, const std::string& theater, const std::string& mission) {
+    if (!RegionAllowed(n)) {LOG("lobby: outpost region %d locked",n);return;}
     std::string zone = "Outpost" + std::to_string(n);
     for (const auto& z : kThemeMaps) {
         if (zone != z.name) continue;
@@ -324,7 +367,7 @@ void __fastcall StartCriticalMission(uintptr_t context, void*, int32_t minPower,
 void StartLaunchScreen(uintptr_t context, const std::string& friendHost) {
     g_lobby = Lobby{};
     g_lobby.active = true;
-    g_lobby.context = context;
+    g_lobby.context = context;g_lobby.world=engine::World();
     g_lobby.url.swap(g_travel);
     g_lobby.account = backend::AccountId(engine::LocalPlayerController());
     uint64_t generation;
@@ -340,7 +383,8 @@ void StartLaunchScreen(uintptr_t context, const std::string& friendHost) {
     backend::Post(L"/fortnite/api/game/v2/ot65/lobby/play", json, [generation](int status, const std::string& body) {
         Shared answer;
         if (status == 200) ReadState(body, answer);
-        answer.answer = status != 200                                   ? -1
+        answer.answer = status == 403                                   ? 4
+                        : status != 200                                   ? -1
                         : body.find("\"joined\"") != std::string::npos  ? 2
                         : body.find("\"running\"") != std::string::npos ? 3
                         : body.find("\"none\"") != std::string::npos    ? 4
@@ -380,13 +424,29 @@ void __fastcall ExecDisconnectFromLobby(uintptr_t context, void*, void* stack, v
 // a zone it goes back to the lobby instead (next tick, as the results screen's leave does); in the lobby it leaves the
 // party as before.
 constexpr uint32_t kLeavePartyExec = 0x00A41340;
-bool g_leaveZone = false;
+constexpr uint32_t kServerLeaveOutpostExec = 0x00A50E80;
+uintptr_t g_leaveZone = 0;
 
+bool QueueLeaveParty() {
+    uintptr_t gm=engine::GameMode();
+    if(!game::Outpost() && (!gm || engine::Name(At<uint32_t>(gm,0xC))!="FortGameMode") && !engine::IsA(engine::LocalPlayerController(),"FortPlayerControllerOutpost")) return false;
+    if (net::IsClient()) return false;
+    g_leaveZone=engine::World();
+    LOG("lobby: leave confirmation received; return queued");
+    return true;
+}
 void __fastcall ExecLeaveParty(uintptr_t context, void*, void* stack, void* result) {
-    uintptr_t gameMode = engine::GameMode();
-    if (!gameMode || engine::Name(At<uint32_t>(gameMode, 0xC)) != "FortGameMode") return CallExec(kLeavePartyExec, context, stack, result);
+    if (!QueueLeaveParty()) return CallExec(kLeavePartyExec, context, stack, result);
     Finish(stack);
-    g_leaveZone = true;
+}
+void __fastcall ExecServerLeaveOutpost(uintptr_t context, void*, void* stack, void* result) {
+    if (context != engine::LocalPlayerController() || !engine::IsA(context,"FortPlayerControllerOutpost") || !QueueLeaveParty())
+        return CallExec(kServerLeaveOutpostExec,context,stack,result);
+    Finish(stack);
+    LOG("lobby: ServerLeaveOutpostAsParty intercepted");
+}
+void __fastcall LeavePartyNative(uintptr_t context,void*) {
+    if(!QueueLeaveParty()) reinterpret_cast<void(__thiscall*)(uintptr_t)>(engine::Va(0x820600))(context);
 }
 
 void __fastcall ExecIsInLobby(uintptr_t context, void*, void* stack, void* result) {
@@ -404,19 +464,37 @@ std::string CurrentTheater() {
                ? ReadFString(theaters.data + static_cast<uintptr_t>(index) * TheaterSize + TheaterUniqueId) : "";
 }
 
+// Original map getter queries an absent MCP world record. Read the same earned levels as the zone loadout.
+int __fastcall MapOutpostLevel(uintptr_t context,void*,int slot,uintptr_t structure) {
+    const auto theater=CurrentTheater();int n=0;
+    for(const auto& t:kTheaterOutposts) if(theater==t.theater) n=t.outpost;
+    const char* names[]={"Outpost_StormShield","Outpost_HarvestingOptimizer","Outpost_StorageVault","Outpost_CraftingTable","Outpost_Fabricator","Outpost_POST"};
+    const auto name=engine::Name(structure);
+    const auto account=backend::AccountId(engine::LocalPlayerController());
+    {
+        std::lock_guard<std::mutex> guard(g_regionLock);
+        if(n && g_mapKnown[n] && !account.empty() && account==g_regionAccount)
+            for(int i=0;i<6;++i) if(name==names[i]) return g_mapLevels[n][i];
+    }
+    return reinterpret_cast<int(__thiscall*)(uintptr_t,int,uintptr_t)>(engine::Va(0x20239f0))(context,slot,structure);
+}
+
 void __fastcall ExecEnterOutpost(uintptr_t context, void*, void* stack, void* result) {
     Finish(stack);
     std::string theater = CurrentTheater();
     const auto* chosen = &kTheaterOutposts[0];  // Stonewood's when the theater map can't say
     for (const auto& t : kTheaterOutposts)
         if (theater == t.theater) chosen = &t;
-    OpenOutpost(chosen->outpost, chosen->theater, chosen->mission);
-    *static_cast<bool*>(result) = true;
+    bool permitted=RegionAllowed(chosen->outpost);
+    if(permitted) OpenOutpost(chosen->outpost, chosen->theater, chosen->mission);
+    *static_cast<bool*>(result) = permitted;
 }
 
 void __fastcall ExecIsOutpostPermitted(uintptr_t context, void*, void* stack, void* result) {
     Finish(stack);
-    *static_cast<bool*>(result) = true;
+    int n=1; const auto theater=CurrentTheater();
+    for (const auto& t:kTheaterOutposts) if(theater==t.theater) n=t.outpost;
+    *static_cast<bool*>(result) = RegionAllowed(n);
 }
 
 void __fastcall ExecIsWorldRecordLoaded(uintptr_t context, void*, void* stack, void* result) {
@@ -427,22 +505,28 @@ void __fastcall ExecIsWorldRecordLoaded(uintptr_t context, void*, void* stack, v
 
 // FMulticastScriptDelegate::ProcessMulticastDelegate: each bound object's function of that name, given the parameters.
 void Broadcast(uintptr_t object, int delegate, void* params) {
-    engine::TArray& list = At<engine::TArray>(object, delegate);
-    std::vector<uint8_t> copy(list.data && list.num > 0 ? static_cast<size_t>(list.num) * ScriptDelegateSize : 0);
-    if (!copy.empty()) memcpy(copy.data(), reinterpret_cast<const void*>(list.data), copy.size());
+    if(!engine::IsLive(object))return;
+    const auto world=engine::World();
+    const auto list=mem::ReadOr<engine::TArray>(object+delegate);
+    if(!list.data||list.num<=0||list.num>256||list.num>list.max)return;
+    std::vector<uint8_t> copy(static_cast<size_t>(list.num)*ScriptDelegateSize);
+    if(!mem::Copy(copy.data(),list.data,copy.size()))return;
     auto weakGet = reinterpret_cast<uintptr_t(__thiscall*)(uintptr_t, bool)>(engine::Va(kWeakGet));
     for (size_t at = 0; at < copy.size(); at += ScriptDelegateSize) {
+        if(engine::World()!=world||!engine::IsLive(object))break;
         uintptr_t entry = reinterpret_cast<uintptr_t>(copy.data()) + at;
         uintptr_t target = weakGet(entry, false);
         std::string name = engine::NameOf(At<int32_t>(entry, DelegateFunctionName));
-        uintptr_t function = target ? engine::FindFunctionOn(At<uint32_t>(target, ObjectClass), name.c_str()) : 0;
+        uintptr_t function = engine::IsLive(target) ? engine::FindFunctionOn(At<uint32_t>(target, ObjectClass), name.c_str()) : 0;
         if (function) engine::ProcessEvent(target, function, params);
     }
 }
 
 // Who listens to a delegate ("Lobby-LaunchControl_C.LobbyStartedEvent, ..."), for the log.
 std::string Bound(uintptr_t object, int delegate) {
-    engine::TArray& list = At<engine::TArray>(object, delegate);
+    if(!engine::IsLive(object))return "gone";
+    auto list=mem::ReadOr<engine::TArray>(object+delegate);
+    if(list.num<0||list.num>list.max||list.num>256||(list.num&&!mem::Readable(list.data,list.num*ScriptDelegateSize)))return "invalid";
     auto weakGet = reinterpret_cast<uintptr_t(__thiscall*)(uintptr_t, bool)>(engine::Va(kWeakGet));
     std::string names;
     for (int32_t i = 0; list.data && i < list.num && i < 16; i++) {
@@ -479,20 +563,24 @@ void AdvanceLobby(uint64_t now) {
         shared = g_shared;
         g_shared.fresh = false;
     }
-    if (!engine::IsLive(context)) {
+    if (!engine::IsLive(context)||g_lobby.world!=engine::World()) {
         LOG("lobby: the matchmaking context went away; no launch screen");
         if (!g_lobby.host.empty()) Tell(g_lobby.host, "/leave", g_lobby.account);
         g_lobby = Lobby{};
         return;
     }
     if (g_lobby.cancel) return LeaveLaunchScreen(context, "left the launch screen");
+    const auto world=g_lobby.world;
+    const auto stillHere=[&]{return g_lobby.active&&g_lobby.context==context&&engine::World()==world&&engine::IsLive(context)&&!g_lobby.cancel;};
 
     // The backend's answer to Play.
     if (shared.answer && !g_lobby.answered) {
         g_lobby.answered = true;
-        if (shared.answer == 4) return LeaveLaunchScreen(context, "the friend has no launch screen or game to join any more");
+        if (shared.answer == 4) return LeaveLaunchScreen(context, "mission unavailable or region locked");
         if (shared.answer == 3 && !shared.address.empty()) {  // another player's game runs: join it instead
             Broadcast(context, OnLobbyTimeExpired, params);
+            if(!stillHere())return;
+            g_queuedWorld=world;g_queuedAt=now;
             LOG("lobby: another player's game runs at %s; joining it", shared.address.c_str());
             {
                 std::lock_guard<std::mutex> guard(g_sharedLock);
@@ -518,13 +606,13 @@ void AdvanceLobby(uint64_t now) {
     if (!g_lobby.started) {
         g_lobby.started = true;
         g_lobby.endsAt = now + kLobbySeconds * 1000ULL;
-        Broadcast(context, OnMatchmakingStarted, params);
+        Broadcast(context, OnMatchmakingStarted, params);if(!stillHere())return;
         params[0] = kMatchmakingSuccess;
-        Broadcast(context, OnMatchmakingComplete, params);
+        Broadcast(context, OnMatchmakingComplete, params);if(!stillHere())return;
         params[0] = 0;
-        Broadcast(context, OnLobbyStarted, params);
+        Broadcast(context, OnLobbyStarted, params);if(!stillHere())return;
         params[0] = 1;  // the "server" is ready at once: Launch can be pressed
-        Broadcast(context, OnWorldRecordLoadedChanged, params);
+        Broadcast(context, OnWorldRecordLoadedChanged, params);if(!stillHere())return;
         params[0] = 0;
         LOG("lobby: the launch screen is up; the zone opens in %d s, or at Launch. OnLobbyStarted: %s; OnLobbyTimeUpdated: %s",
             kLobbySeconds, Bound(context, OnLobbyStarted).c_str(), Bound(context, OnLobbyTimeUpdated).c_str());
@@ -565,7 +653,7 @@ void AdvanceLobby(uint64_t now) {
     if (g_lobby.ready) {  // alone, the player being ready is everyone being ready
         g_lobby.ready = false;
         params[0] = 1;
-        Broadcast(context, OnLocalReadyUpStatusChange, params);
+        Broadcast(context, OnLocalReadyUpStatusChange, params);if(!stillHere())return;
         params[0] = 0;
         g_lobby.launch = true;
     }
@@ -574,7 +662,7 @@ void AdvanceLobby(uint64_t now) {
         g_lobby.shown = left;
         int32_t seconds = left;
         memcpy(params, &seconds, sizeof(seconds));
-        Broadcast(context, OnLobbyTimeUpdated, params);
+        Broadcast(context, OnLobbyTimeUpdated, params);if(!stillHere())return;
         memset(params, 0, sizeof(seconds));
     }
     if (left > 0 && !g_lobby.launch) return;
@@ -589,7 +677,8 @@ void AdvanceLobby(uint64_t now) {
             LOG("lobby: launched; waiting for %s's zone", g_lobby.host.c_str());
         }
         if (!g_lobby.address.empty()) {
-            Broadcast(context, OnLobbyTimeExpired, params);
+            Broadcast(context, OnLobbyTimeExpired, params);if(!stillHere())return;
+            g_queuedWorld=world;g_queuedAt=now;
             std::string address = g_lobby.address;
             LOG("lobby: %s's zone is up at %s; joining it", g_lobby.host.c_str(), address.c_str());
             {
@@ -605,7 +694,7 @@ void AdvanceLobby(uint64_t now) {
         return;
     }
 
-    if (!left) Broadcast(context, OnLobbyTimeExpired, params);
+    if (!left) {Broadcast(context, OnLobbyTimeExpired, params);if(!stillHere())return;}
     LOG("lobby: %s; opening the zone%s", g_lobby.launch ? "launched" : "the lobby clock ran out",
         g_lobby.players > 1 ? (" (" + std::to_string(g_lobby.players - 1) + " other player(s) join it once it is up)").c_str() : "");
     {
@@ -633,14 +722,14 @@ std::wstring ReadWide(uintptr_t at) {
     int32_t num = At<int32_t>(at, 4);
     return data && num > 1 ? std::wstring(data, num - 1) : std::wstring();
 }
-void UnlockAllZones() {
+void EnforceZoneRequirements() {
     static uintptr_t seen = 0;
     uintptr_t controller = engine::LocalPlayerController();
-    if (!controller || controller == seen) return;
+    if (!engine::IsLive(controller) || controller == seen) return;
     seen = controller;
     if (!engine::IsA(controller, "FortPlayerControllerFrontEnd")) return;
-    At<uint8_t>(controller, FrontEndUnlockAllZones) = 1;
-    LOG("lobby: every zone unlocked (bUnlockAllZones)");
+    At<uint8_t>(controller, FrontEndUnlockAllZones) = 0;
+    LOG("lobby: original zone requirements enabled");
 }
 
 // The account id of a Friends list entry, or "" (a header, an invite).
@@ -705,6 +794,8 @@ bool Install() {
     At<uint32_t>(function, FunctionNative) = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&ExecStartMatchmaking));
     if (!engine::PatchCall(kStartCriticalMissionCall, kStartCriticalMission, reinterpret_cast<void*>(&StartCriticalMission)))
         LOG("lobby: StartCriticalMission's call not found: a quest's mission tile still searches for a server");
+    LOG("lobby: native leave path %s",engine::PatchCall(0xa41354,0x820600,reinterpret_cast<void*>(&LeavePartyNative))?"hooked":"NOT hooked");
+    LOG("lobby: outpost map levels %s",engine::PatchCall(0x2209e10,0x20239f0,reinterpret_cast<void*>(&MapOutpostLevel))?"hooked":"NOT hooked");
     bool friends = engine::PatchCall(kCanBeJoinedCall, kCanBeJoined, reinterpret_cast<void*>(&CanBeJoined)) &&
                    engine::PatchCall(kJoinPartyCall, kJoinParty, reinterpret_cast<void*>(&JoinParty));
     LOG("lobby: the Friends list's Join %s", friends ? "takes this player to that friend's launch screen or game" : "NOT wrapped");
@@ -719,6 +810,7 @@ bool Install() {
         { "/Script/FortniteGame.FortMatchmakingContext.DisconnectFromLobby", kDisconnectFromLobbyExec, &ExecDisconnectFromLobby },
         { "/Script/FortniteGame.FortMatchmakingContext.IsInLobby", kIsInLobbyExec, &ExecIsInLobby },
         { "/Script/FortniteGame.FortPartyContext.LeaveParty", kLeavePartyExec, &ExecLeaveParty },
+        { "/Script/FortniteGame.FortPlayerControllerOutpost.ServerLeaveOutpostAsParty", kServerLeaveOutpostExec, &ExecServerLeaveOutpost },
         { "/Script/FortniteGame.FortMatchmakingContext.IsWorldRecordLoaded", kIsWorldRecordLoadedExec, &ExecIsWorldRecordLoaded },
         { "/Script/FortniteGame.FortMatchmakingContext.EnterOutpost", kEnterOutpostExec, &ExecEnterOutpost },
         { "/Script/FortniteGame.FortMatchmakingContext.IsOutpostPermitted", kIsOutpostPermittedExec, &ExecIsOutpostPermitted },
@@ -738,18 +830,21 @@ bool Install() {
     return true;
 }
 
+bool LaunchPending(){return g_lobby.active||!g_travel.empty()||(g_queuedWorld&&g_queuedWorld==engine::World()&&GetTickCount64()-g_queuedAt<15000); }
 void Advance(uint64_t now) {
-    UnlockAllZones();
+    EnforceZoneRequirements();
+    RefreshRegion(now);
     AskJoinable(now);
     if (g_leaveZone) {
-        g_leaveZone = false;
-        LOG("lobby: left the party in a zone; back to the lobby");
-        endzone::RequestLeave();
+        const auto world=g_leaveZone;
+        g_leaveZone = 0;
+        if (world==engine::World()) endzone::RequestLeave();
     }
-    if (g_lobby.active) AdvanceLobby(now);
+    if(g_lobby.active){AdvanceLobby(now);return;}
     if (g_travel.empty()) return;
     std::string url;
     url.swap(g_travel);
+    g_queuedWorld=engine::World();g_queuedAt=now;
     LOG("lobby: opening %s", url.c_str());
     trace::Execute("travel " + url);
 }
