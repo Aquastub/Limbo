@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <cstring>
 #include <vector>
+#include <unordered_map>
 
 namespace ue {
 
@@ -115,12 +116,18 @@ void Refresh() {
 std::string NameOf(int32_t index) {
     if (index >= g.numNames) Refresh();
     if (index < 0 || index >= g.numNames) return "";
+    static thread_local uintptr_t table=0;
+    static thread_local std::unordered_map<int32_t,std::string> cache;
+    if(table!=g.names){cache.clear();table=g.names;}
+    auto known=cache.find(index);if(known!=cache.end())return known->second;
     uintptr_t chunk = mem::ReadOr<uint32_t>(g.names + (index / kNameChunkSize) * 4);
     if (!chunk) return "";
     uintptr_t entry = mem::ReadOr<uint32_t>(chunk + (index % kNameChunkSize) * 4);
     if (!entry) return "";
     int32_t stored = mem::ReadOr<int32_t>(entry + kNameEntryIndex);
-    return ReadName(entry + kNameEntryString, (stored & 1) != 0);
+    auto name=ReadName(entry + kNameEntryString, (stored & 1) != 0);
+    if(!name.empty()&&cache.size()<131072)cache.emplace(index,name);
+    return name;
 }
 
 uintptr_t ObjectAt(int32_t index) {
