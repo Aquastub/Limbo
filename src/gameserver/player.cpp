@@ -2157,7 +2157,7 @@ static void PreviewEmote49(uintptr_t store,uintptr_t pawn,uintptr_t type,const s
     const auto duration=reinterpret_cast<float(__thiscall*)(uintptr_t,uintptr_t,float,uint32_t,uint32_t)>(engine::Va(0x825af0))(pawn,montage,1.f,0,0);
     if(engine::World()!=world||g_previewEpoch47.Value()!=epoch||!engine::IsLive(pawn)||!std::isfinite(duration)||duration<=0)return;
     const auto binding=g_previewAnimations.find(pawn);if(binding!=g_previewAnimations.end())binding->second.idle.Cancel();
-    state.consumed=request;state.kind=kind;state.lastPlayed=now;state.pawn=pawn;state.store=store;state.type=type;state.epoch=epoch;state.until=now+static_cast<ULONGLONG>(std::min(duration,60.f)*1000.f);
+    state.consumed=request;state.kind=kind;state.lastPlayed=now;state.pawn=pawn;state.store=store;state.type=type;state.epoch=epoch;state.until=now+static_cast<ULONGLONG>((std::min)(duration,60.f)*1000.f);
     LOG("hero50: preview %s playing %.2fs; authored pose will be restored",kind.c_str(),duration);
 }
 static bool ApplyPreviewRecruitVariant(uintptr_t store,uintptr_t pawn,uintptr_t type,const std::string& variant,bool force=false,bool remote=false){
