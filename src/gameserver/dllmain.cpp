@@ -54,10 +54,11 @@ static LONG CALLBACK LogCrash(EXCEPTION_POINTERS* info) {
         if (IsBadReadPtr(words + i, 4)) break;
         if (words[i] >= base + 0x1000 && words[i] < end) found += sprintf_s(stack + found * 10, 11, " %08X", toFile(words[i])) > 0;
     }
-    LOG("CRASH: access violation at %08X (%s %08X), eax %08X ecx %08X edx %08X esi %08X edi %08X; stack:%s",
+    LOG("CRASH: access violation at %08X (%s %08X), eax %08X ebx %08X ecx %08X edx %08X esi %08X edi %08X esp %08X ebp %08X; stack:%s",
         toFile(eip), info->ExceptionRecord->ExceptionInformation[0] ? "writing" : "reading",
-        static_cast<unsigned>(info->ExceptionRecord->ExceptionInformation[1]), info->ContextRecord->Eax, info->ContextRecord->Ecx,
-        info->ContextRecord->Edx, info->ContextRecord->Esi, info->ContextRecord->Edi, stack);
+        static_cast<unsigned>(info->ExceptionRecord->ExceptionInformation[1]), info->ContextRecord->Eax, info->ContextRecord->Ebx, info->ContextRecord->Ecx,
+        info->ContextRecord->Edx, info->ContextRecord->Esi, info->ContextRecord->Edi,
+        info->ContextRecord->Esp, info->ContextRecord->Ebp, stack);
     return EXCEPTION_CONTINUE_SEARCH;
 }
 

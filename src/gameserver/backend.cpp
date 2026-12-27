@@ -6,6 +6,10 @@
 #include <winhttp.h>
 #include <thread>
 #include <vector>
+#include <deque>
+#include <utility>
+#include <mutex>
+#include <condition_variable>
 
 #pragma comment(lib, "winhttp.lib")
 
@@ -98,22 +102,51 @@ int Request(const wchar_t* verb, const std::wstring& path, const std::string& bo
     if (session) WinHttpCloseHandle(session);
     return status;
 }
+// Inventory snapshots, upgrades and rewards must not race with one another or a subsequent loadout.
+// This queue is process-lifetime state (the DLL lives for the client process).
+struct ProfileQueue {
+    std::mutex lock;
+    std::condition_variable changed;
+    std::deque<std::function<void()>> work;
+    ProfileQueue() { std::thread([this] {
+        for (;;) {
+            std::function<void()> job;
+            { std::unique_lock<std::mutex> guard(lock); changed.wait(guard, [&] { return !work.empty(); });
+              job = std::move(work.front()); work.pop_front(); }
+            job();
+        }
+    }).detach(); }
+    void Submit(std::function<void()> job) {
+        { std::lock_guard<std::mutex> guard(lock); work.push_back(std::move(job)); }
+        changed.notify_one();
+    }
+};
+void Dispatch(const std::wstring& path, std::function<void()> job) {
+    const bool ordered = path.find(L"/ot65/loadout/") != std::wstring::npos ||
+        path.find(L"/ot65/zone/leave") != std::wstring::npos ||
+        path.find(L"/ot65/mission/end") != std::wstring::npos ||
+        path.find(L"/ot65/outpost/") != std::wstring::npos ||
+        path.find(L"/ot65/region-access/") != std::wstring::npos;
+    if (ordered) { static auto* queue = new ProfileQueue; queue->Submit(std::move(job)); }
+    else std::thread(std::move(job)).detach();
+}
 }  // namespace
+bool LocalAddress(){const auto& h=BackendAddress().host;return h==L"127.0.0.1"||h==L"localhost"||h==L"::1";}
 
 void Post(const std::wstring& path, const std::string& json, std::function<void(int, const std::string&)> done) {
-    std::thread([path, json, done] {
+    Dispatch(path, [path, json, done] {
         std::string response;
         int status = Request(L"POST", path, json, response);
         if (done) done(status, response);
-    }).detach();
+    });
 }
 
 void Get(const std::wstring& path, std::function<void(int, const std::string&)> done) {
-    std::thread([path, done] {
+    Dispatch(path, [path, done] {
         std::string response;
         int status = Request(L"GET", path, "", response);
         if (done) done(status, response);
-    }).detach();
+    });
 }
 
 std::string AccountId(uintptr_t pc) {
