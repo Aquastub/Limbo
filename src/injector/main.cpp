@@ -18,17 +18,17 @@ static FILE* g_log = nullptr;
 static void Log(const wchar_t* fmt, ...) {
     SYSTEMTIME now{};
     GetLocalTime(&now);
-    fLog(stdout, L"[%04u-%02u-%02u %02u:%02u:%02u.%03u] ", now.wYear, now.wMonth, now.wDay,
+    fwprintf(stdout, L"[%04u-%02u-%02u %02u:%02u:%02u.%03u] ", now.wYear, now.wMonth, now.wDay,
              now.wHour, now.wMinute, now.wSecond, now.wMilliseconds);
     va_list args;
     va_start(args, fmt);
-    vfLog(stdout, fmt, args);
+    vfwprintf(stdout, fmt, args);
     va_end(args);
     if (g_log) {
-        fLog(g_log, L"[%04u-%02u-%02u %02u:%02u:%02u.%03u] ", now.wYear, now.wMonth, now.wDay,
+        fwprintf(g_log, L"[%04u-%02u-%02u %02u:%02u:%02u.%03u] ", now.wYear, now.wMonth, now.wDay,
                  now.wHour, now.wMinute, now.wSecond, now.wMilliseconds);
         va_start(args, fmt);
-        vfLog(g_log, fmt, args);
+        vfwprintf(g_log, fmt, args);
         va_end(args);
         fflush(g_log);
     }
