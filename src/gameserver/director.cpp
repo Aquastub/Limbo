@@ -1825,17 +1825,25 @@ int SpawnRoamerGroup(const PlayerSpots& players, int remaining, bool alarm=false
     }
     QueryPerformanceCounter(&searched);
     if (!found) return 0;
+    // Smashers are deliberately excluded from random ambient groups at night.
+    // Keep the group available during daytime; alarm and scripted encounter spawns
+    // use their own enemy selection paths and are unaffected.
+    auto blacklistedAtNight = [](const RoamerGroup& candidate) {
+        return g_night && std::strcmp(candidate.pool[0], "smasher") == 0;
+    };
     int total = 0;
-    for (const auto& g : kRoamerGroups) total += g.weight;
+    for (const auto& g : kRoamerGroups) if (!blacklistedAtNight(g)) total += g.weight;
     int pick = static_cast<int>(Random(static_cast<uint32_t>(total)));
-    const RoamerGroup* group = &kRoamerGroups[0];
+    const RoamerGroup* group = nullptr;
     for (const auto& g : kRoamerGroups) {
+        if (blacklistedAtNight(g)) continue;
         if (pick < g.weight) {
             group = &g;
             break;
         }
         pick -= g.weight;
     }
+    if (!group) return 0;
     int poolSize = 0;
     while (poolSize < 5 && group->pool[poolSize]) poolSize++;
     int size = alarm ? othorde::GroupSize : group->minSize + static_cast<int>(Random(static_cast<uint32_t>(group->maxSize - group->minSize + 1)));
