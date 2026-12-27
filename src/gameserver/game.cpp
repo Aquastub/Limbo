@@ -432,7 +432,7 @@ void AdvanceDayClock(uintptr_t pc, uintptr_t state, ULONGLONG now) {
     otsafety::FixedNotice<4>(pc);
     // Provisional difficulty increase, no compounding or override on an unknown base.
     if (!game::Outpost() && g_zone.initialDifficulty>0) {
-        float difficulty=g_zone.initialDifficulty+0.5f*(day-static_cast<int>(g_zone.initialWorldDays));
+        float difficulty=g_zone.initialDifficulty+0.1f*(day-static_cast<int>(g_zone.initialWorldDays));
         reinterpret_cast<void(__thiscall*)(uintptr_t,float)>(engine::Va(0x008769D0))(cheat,difficulty);
     }
     g_zone.lastClockDay=day;
