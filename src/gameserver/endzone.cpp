@@ -402,6 +402,9 @@ void OnPlayerDeath(uintptr_t pawn) {
     if (!game::g_on.endzone || !IsZone() || game::Tutorial() || net::IsClient() ||
         g_state.stage!=kIdle || g_state.endAt || !net::JoinedControllers().empty()) return;
     if(g_state.playerDied)return;
+    // Normal-only: never enter the custom defeat path unless a validated
+    // permadeath loadout is active. With Normal mode, native respawn owns death.
+    if(!loadout::PermadeathReady55(engine::LocalPlayerController(),true))return;
     const bool ordinary=CurrentDeathPawn(pawn)&&!game::Outpost();
     const bool armed=ArmedPawn57(pawn);
     if(!ordinary&&!armed)return;
