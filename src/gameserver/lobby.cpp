@@ -361,8 +361,10 @@ void __fastcall StartCriticalMission(uintptr_t context, void*, int32_t minPower,
         g_lobby.launch = true;
         return;
     }
-    if (OpenSelected() || OpenQuickMatch(minPower, maxPower)) {
-        if(g_mission==kResupplyMissionGuid)game::RequestResupply();
+    bool opened=OpenSelected();
+    if(opened&&g_mission==kResupplyMissionGuid)opened=false;
+    if(!opened)opened=OpenQuickMatch(minPower,maxPower);
+    if(opened) {
         StartLaunchScreen(context);
         return;
     }
