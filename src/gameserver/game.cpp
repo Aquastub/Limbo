@@ -264,105 +264,44 @@ struct Zone {
 
 };
 Zone g_zone;
-// Replenishment is a free-roam collection round. The host owns the clock; teammate pickup totals
-// are relayed through the shared backend and published in two replicated FortGameState timer fields.
-constexpr int kReplenishmentGoal = 150;
+// Resupply is a free-roam collection round. The host owns the ten-minute clock and
+// publishes its mode marker and remaining time through the replicated game-state fields.
 constexpr int kReplenishmentMarker = 1500;
-constexpr ULONGLONG kReplenishmentDurationMs = 15ULL * 60ULL * 1000ULL;
+constexpr ULONGLONG kReplenishmentDurationMs = 10ULL * 60ULL * 1000ULL;
 constexpr int kReplenishmentVoteField = 0x2B4, kReplenishmentLeaveField = 0x3D4;
-struct ReplenishmentStock { int wood=0, stone=0, metal=0; };
 bool g_replenishmentRequested=false, g_replenishmentActive=false;
 uintptr_t g_replenishmentWorld=0;
-ULONGLONG g_replenishmentStartedAt=0, g_replenishmentNextReport=0, g_replenishmentNextPoll=0;
-std::string g_replenishmentHostAccount;
-ReplenishmentStock g_replenishmentLocal;
-std::atomic<int> g_replenishmentTeamTotal{0};
-
-int ReplenishmentJsonInt(const std::string& json,const char* key) {
-    const std::string token=std::string("\"")+key+"\":";
-    const auto at=json.find(token);
-    return at==std::string::npos ? -1 : std::atoi(json.c_str()+at+token.size());
-}
-
-int ReplenishmentLocalTotal() { return g_replenishmentLocal.wood+g_replenishmentLocal.stone+g_replenishmentLocal.metal; }
-
-void ReplenishmentReport() {
-    const auto pc=engine::LocalPlayerController();
-    const std::string account=backend::AccountId(pc);
-    if(g_replenishmentHostAccount.empty()||account.empty())return;
-    const std::string json="{\"hostAccountId\":\""+g_replenishmentHostAccount+
-        "\",\"accountId\":\""+account+
-        "\",\"wood\":"+std::to_string(g_replenishmentLocal.wood)+
-        ",\"stone\":"+std::to_string(g_replenishmentLocal.stone)+
-        ",\"metal\":"+std::to_string(g_replenishmentLocal.metal)+"}";
-    backend::Post(L"/fortnite/api/game/v2/ot65/replenishment/report",json,[](int status,const std::string&){
-        if(status!=200)LOG("replenishment: teammate progress report returned HTTP %d",status);
-    });
-}
-
-void ReplenishmentPickup(uintptr_t effect) {
-    if(!g_replenishmentActive||g_replenishmentWorld!=engine::World()||!engine::IsLive(effect))return;
-    constexpr int EffectItemDefinition=0x248, ActorOwner=0x5C, PickupEntry=0x250, EntryCount=0xC;
-    const auto definition=At<uint32_t>(effect,EffectItemDefinition);
-    if(!engine::IsA(definition,"FortResourceItemDefinition"))return;
-    std::string name=engine::Name(definition);
-    std::transform(name.begin(),name.end(),name.begin(),[](unsigned char c){return static_cast<char>(std::tolower(c));});
-    int* destination=nullptr;
-    if(name.find("wood")!=std::string::npos)destination=&g_replenishmentLocal.wood;
-    else if(name.find("stone")!=std::string::npos)destination=&g_replenishmentLocal.stone;
-    else if(name.find("metal")!=std::string::npos)destination=&g_replenishmentLocal.metal;
-    if(!destination)return;
-    const auto pickup=At<uint32_t>(effect,ActorOwner);
-    int count=engine::IsA(pickup,"FortPickup")?At<int32_t>(pickup,PickupEntry+EntryCount):0;
-    if(count<=0)count=10;
-    *destination=(std::min)(1000000,*destination+count);
-}
+ULONGLONG g_replenishmentStartedAt=0;
 
 void ReplenishmentActivateClient(uintptr_t gameState) {
     if(g_replenishmentActive||!net::IsClient()||!engine::IsLive(gameState))return;
-    const int marker=At<int32_t>(gameState,kReplenishmentVoteField);
-    if(marker<kReplenishmentMarker||marker>kReplenishmentMarker+kReplenishmentGoal)return;
-    g_replenishmentActive=true;g_replenishmentWorld=engine::World();
-    g_replenishmentHostAccount=lobby::HostAccount();g_replenishmentLocal=ReplenishmentStock{};
-    g_replenishmentNextReport=0;
-    LOG("replenishment: joined host round; shared progress channel %s",g_replenishmentHostAccount.empty()?"unavailable":"ready");
+    if(At<int32_t>(gameState,kReplenishmentVoteField)!=kReplenishmentMarker)return;
+    g_replenishmentActive=true;
+    g_replenishmentWorld=engine::World();
+    LOG("resupply: joined host round; ten-minute timer received");
 }
 
 void ReplenishmentStartHost(ULONGLONG now,uintptr_t gameState) {
-    g_replenishmentActive=true;g_replenishmentWorld=engine::World();g_replenishmentStartedAt=now;
-    g_replenishmentNextReport=0;g_replenishmentNextPoll=0;
-    g_replenishmentHostAccount=backend::AccountId(engine::LocalPlayerController());
-    g_replenishmentLocal=ReplenishmentStock{};g_replenishmentTeamTotal.store(0);
-    if(engine::IsLive(gameState)){At<int32_t>(gameState,kReplenishmentVoteField)=kReplenishmentMarker;At<int32_t>(gameState,kReplenishmentLeaveField)=900;}
-    if(!g_replenishmentHostAccount.empty()){
-        const std::string json="{\"hostAccountId\":\""+g_replenishmentHostAccount+"\",\"accountId\":\""+g_replenishmentHostAccount+"\"}";
-        backend::Post(L"/fortnite/api/game/v2/ot65/replenishment/start",json,[](int status,const std::string&){
-            if(status!=200)LOG("replenishment: couldn't open shared progress channel (HTTP %d)",status);
-        });
-    }else LOG("replenishment: host account ID unavailable; only local pickups can be counted");
-    LOG("replenishment: started; shared team quota %d, time limit 15:00",kReplenishmentGoal);
+    g_replenishmentActive=true;
+    g_replenishmentWorld=engine::World();
+    g_replenishmentStartedAt=now;
+    if(engine::IsLive(gameState)){
+        At<int32_t>(gameState,kReplenishmentVoteField)=kReplenishmentMarker;
+        At<int32_t>(gameState,kReplenishmentLeaveField)=600;
+    }
+    LOG("resupply: started; free resource gathering, time limit 10:00");
 }
 
 void ReplenishmentTick(ULONGLONG now,uintptr_t gameState) {
-    if(!g_replenishmentActive||g_replenishmentWorld!=engine::World()||endzone::Transitioning())return;
-    if(now>=g_replenishmentNextReport){g_replenishmentNextReport=now+1000;ReplenishmentReport();}
-    if(net::IsClient())return;
-    if(now>=g_replenishmentNextPoll&&!g_replenishmentHostAccount.empty()){
-        g_replenishmentNextPoll=now+1000;
-        const std::wstring path=L"/fortnite/api/game/v2/ot65/replenishment/state/"+std::wstring(g_replenishmentHostAccount.begin(),g_replenishmentHostAccount.end());
-        backend::Get(path,[](int status,const std::string& body){
-            if(status==200){const int total=ReplenishmentJsonInt(body,"total");if(total>=0)g_replenishmentTeamTotal.store((std::min)(kReplenishmentGoal,total));}
-        });
-    }
-    const int total=(std::min)(kReplenishmentGoal,(std::max)(g_replenishmentTeamTotal.load(),ReplenishmentLocalTotal()));
+    if(!g_replenishmentActive||g_replenishmentWorld!=engine::World()||endzone::Transitioning()||net::IsClient())return;
     const ULONGLONG elapsed=now>=g_replenishmentStartedAt?now-g_replenishmentStartedAt:0;
     const int secondsLeft=static_cast<int>(elapsed>=kReplenishmentDurationMs?0:(kReplenishmentDurationMs-elapsed+999)/1000);
     if(engine::IsLive(gameState)){
-        At<int32_t>(gameState,kReplenishmentVoteField)=kReplenishmentMarker+total;
+        At<int32_t>(gameState,kReplenishmentVoteField)=kReplenishmentMarker;
         At<int32_t>(gameState,kReplenishmentLeaveField)=secondsLeft;
     }
-    if(total>=kReplenishmentGoal)endzone::FinishReplenishment(true);
-    else if(elapsed>=kReplenishmentDurationMs)endzone::FinishReplenishment(false);
+    // Resupply is completed by surviving the full storm timer; there is no collection quota.
+    if(elapsed>=kReplenishmentDurationMs)endzone::FinishReplenishment(true);
 }
 // Separate lightweight AI work from the 200ms mission maintenance tick.
 ULONGLONG g_nextDirectorWork=0;
@@ -415,8 +354,7 @@ void SyncWorld() {
     if (world == g_zone.world && index==g_zone.worldIndex && serial==g_zone.worldSerial) return;
     if(g_replenishmentWorld && g_replenishmentWorld!=world){
         g_replenishmentActive=false;g_replenishmentWorld=0;g_replenishmentRequested=false;
-        g_replenishmentHostAccount.clear();g_replenishmentLocal=ReplenishmentStock{};g_replenishmentTeamTotal.store(0);
-        g_replenishmentStartedAt=g_replenishmentNextReport=g_replenishmentNextPoll=0;
+        g_replenishmentStartedAt=0;
     }
     if(g_zone.world){std::lock_guard<std::recursive_mutex> guard(engine::Lock());g_queue.clear();g_damagedBuildings.clear();}
     LOG("return41: world state reset %08X -> %08X",static_cast<unsigned>(g_zone.world),static_cast<unsigned>(world));
@@ -799,13 +737,12 @@ static void DrawLegacyClock32(uintptr_t hud,uintptr_t eventFn,void* params){
     draw(hud,&str,{0.f,0.f,0.f,.85f},x+1.5f,y+1.5f,0,scale,false);
     draw(hud,&str,phase==3?LinearColor{.75f,.85f,1.f,1.f}:LinearColor{1.f,.94f,.75f,1.f},x,y,0,scale,false);
     const int replenishmentMarker=At<int32_t>(state,kReplenishmentVoteField);
-    if(replenishmentMarker>=kReplenishmentMarker&&replenishmentMarker<=kReplenishmentMarker+kReplenishmentGoal){
-        static wchar_t replenishmentText[80]{};static int lastCollected=-1,lastRemaining=-1;static String32 replenishmentString{};
-        const int collected=replenishmentMarker-kReplenishmentMarker;
+    if(replenishmentMarker==kReplenishmentMarker){
+        static wchar_t replenishmentText[80]{};static int lastRemaining=-1;static String32 replenishmentString{};
         const int remaining=(std::max)(0,At<int32_t>(state,kReplenishmentLeaveField));
-        if(collected!=lastCollected||remaining!=lastRemaining){
-            const int n=std::swprintf(replenishmentText,80,L"Replenishment  %d/150  %02d:%02d",collected,remaining/60,remaining%60);
-            if(n>0&&n<80){replenishmentString={static_cast<uint32_t>(reinterpret_cast<uintptr_t>(replenishmentText)),n+1,n+1};lastCollected=collected;lastRemaining=remaining;}
+        if(remaining!=lastRemaining){
+            const int n=std::swprintf(replenishmentText,80,L"RESUPPLY  %02d:%02d",remaining/60,remaining%60);
+            if(n>0&&n<80){replenishmentString={static_cast<uint32_t>(reinterpret_cast<uintptr_t>(replenishmentText)),n+1,n+1};lastRemaining=remaining;}
         }
         if(replenishmentString.data){
             const float rx=w*.31f,ry=h*.115f;
@@ -866,7 +803,6 @@ void OnEvent(int event, uintptr_t object, void* params) {
     }
     SyncWorld();
     if (net::IsClient()) {
-        if(event==kPickup){ReplenishmentActivateClient(engine::GameState());ReplenishmentPickup(object);}
         return;  // joined to a host: its server runs the zone
     }
     if(endzone::Transitioning()&&event!=kLeaveZone&&event!=kLeaveOutpost&&event!=kLeaveOutpostConfirmed&&event!=kHudZoneCompleted&&event!=kDeathEffects)return;
@@ -897,7 +833,6 @@ void OnEvent(int event, uintptr_t object, void* params) {
         player::OnHudEnterState();
         break;
     case kPickup:
-        ReplenishmentPickup(object);
         player::OnPickup(object);
         break;
     case kExecuteItem:
