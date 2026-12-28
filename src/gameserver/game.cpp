@@ -1068,9 +1068,9 @@ bool Command(const std::string& cmd, const std::string& arg) {
             if(!engine::IsA(engine::GameMode(),"FortGameModeFrontEnd")){LOG("replenishment: start this mode from Homebase");return;}
             if(g_replenishmentRequested||g_replenishmentActive){LOG("replenishment: a round is already queued or active");return;}
             g_replenishmentRequested=true;
-            LOG("replenishment: opening the Gate launch screen; invite teammates before launching");
-            lobby::PlayFromTab("Gate");
-            if(!lobby::LaunchPending()){g_replenishmentRequested=false;LOG("replenishment: couldn't open the launch screen; open the Play tab and try again");}
+            LOG("resupply: opening the dedicated Resupply tile; invite teammates before launching");
+            lobby::PlayFromTab("Resupply");
+            if(!lobby::LaunchPending()){g_replenishmentRequested=false;LOG("resupply: couldn't open the launch screen; open the Play tab and try again");}
         });
     } else if (cmd == "director") {
         g_queue.push_back([] { director::Spawn(); });
