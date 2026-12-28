@@ -125,17 +125,34 @@ int wmain(int argc, wchar_t** argv) {
         return 1;
     }
 
-    // --wait: the launcher has just been started; the game is the first new process, loaded into a second after it
-    // appears (the DLL waits for the engine by itself), before the game logs in.
+    // --wait: FortniteLauncher may create the client before this injector gets scheduled.
+    // Do not take a "before" snapshot: that can accidentally classify an already-running OT6.5
+    // client as old and wait forever for a second copy that will never launch.
     if (waitSeconds && !onlyPid) {
-        std::vector<DWORD> before = FindCandidates();
-        Log(L"Waiting for %s to start...\n", kProcessName);
+        Log(L"Waiting for %s...\n", kProcessName);
         for (DWORD waited = 0; !onlyPid && waited < waitSeconds * 1000; waited += 250) {
-            for (DWORD pid : FindCandidates())
-                if (std::find(before.begin(), before.end(), pid) == before.end()) onlyPid = pid;
+            const candidates = FindCandidates();
+            for (DWORD pid : candidates) {
+                HANDLE process = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
+                                             FALSE, pid);
+                if (!process) continue;
+                std::wstring image = ProcessImagePath(process);
+                BOOL wow64 = FALSE;
+                IsWow64Process(process, &wow64);
+                CloseHandle(process);
+                Log(L"observed candidate pid %lu: %s\n", pid,
+                    image.empty() ? L"<path unavailable>" : image.c_str());
+                if (image.find(kRequiredPathPart) != std::wstring::npos && wow64) {
+                    onlyPid = pid;
+                    break;
+                }
+            }
             if (!onlyPid) Sleep(250);
         }
-        if (!onlyPid) { Log(L"The game didn't start within %lu s.\n", waitSeconds); return 1; }
+        if (!onlyPid) {
+            Log(L"No 32-bit OT6.5 client at the expected build path appeared within %lu s.\n", waitSeconds);
+            return 1;
+        }
         Sleep(1000);
     }
 
