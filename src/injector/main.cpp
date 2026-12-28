@@ -131,7 +131,7 @@ int wmain(int argc, wchar_t** argv) {
     if (waitSeconds && !onlyPid) {
         Log(L"Waiting for %s...\n", kProcessName);
         for (DWORD waited = 0; !onlyPid && waited < waitSeconds * 1000; waited += 250) {
-            const candidates = FindCandidates();
+            const std::vector<DWORD> candidates = FindCandidates();
             for (DWORD pid : candidates) {
                 HANDLE process = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
                                              FALSE, pid);
