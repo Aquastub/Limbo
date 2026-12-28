@@ -79,6 +79,7 @@ void AfterPlayerDeath(uintptr_t pawn,uintptr_t function,void* params); // native
 void OnHudZoneCompleted();  // NewHUD_C.HandleZoneCompleted ran: the results layer is up
 void FinishObservedOutpost(uintptr_t mission,int level);
 void Finish(bool won);      // ends the zone now (testing)
+void FinishReplenishment(bool won); // Replenishment results; never grants normal mission rewards
 void ClientCheck();          // a co-op player who joined: the host's results screen (game thread, ticks)
 void ClientReturned(uintptr_t zoneWorld);  // a co-op player who joined is back in the lobby: its UI is checked
 bool Transitioning();
@@ -215,6 +216,7 @@ bool LaunchPending();
 std::wstring MissionInfo();    // the chosen mission's FortMissionInfo path for the zone being opened, or ""
 void ForgetMission();          // loaded: later zones use the default mission again
 void PlayFromTab(const std::string& part);
+std::string HostAccount(); // host account retained by a joined client after the launch screen closes
 void PartyTest(const std::string& arg);  // `party [invite|join <n>]`: the Friends panel's entries and actions (tests)
 void Outpost(int n);                        // `outpost [1-4]`: the outpost zone (the storm shield base)
 void PlayMission(const std::string& arg);   // `playmission <generator> [zone]`: that mission at once (tests)  // `lobbyplay [generator name part]`: Play on the Play tab (tests)
