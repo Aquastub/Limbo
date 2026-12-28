@@ -253,25 +253,51 @@ void Watchdog() {
     LOG("endzone: still in the zone; travelling to /Game/Maps/FortniteEntry directly");
 }
 
-// Back in the frontend: its level blueprint normally switches the UI to FrontEnd (3); if it did not, do it.
+// Back in the frontend: its level blueprint normally switches the UI to FrontEnd (3).
+// If it does not, keep retrying until the UI manager confirms FrontEnd instead of clearing
+// the return marker after one unverified async request.
 void CheckFrontend(ULONGLONG now) {
+    static ULONGLONG returnStarted = 0, nextAttempt = 0;
     if (ReturnLoading() || now - g_returnedAt < kFrontendUiMs || engine::World() == g_returnedFrom) return;
-    g_returnedAt = 0;
-    int state = player::UiState();
-    if (state == 3 || state < 0) {
-        LOG("endzone: back in the lobby (UI state %d)", state);
+
+    if (returnStarted != g_returnedAt) {
+        returnStarted = g_returnedAt;
+        nextAttempt = 0;
+    }
+    if (now < nextAttempt) return;
+    nextAttempt = now + 1000;  // async UI transition: verify/retry at most once per second
+
+    const int state = player::UiState();
+    if (state == 3) {
+        LOG("endzone: back in the lobby; FrontEnd UI state verified");
+        g_returnedAt = 0;
         return;
     }
-    uintptr_t pc = engine::LocalPlayerController();
-    uintptr_t action = engine::FindObject("/Script/FortniteUI.Default__FortAsyncAction_SetUIState", "FortAsyncAction_SetUIState");
+    if (state < 0) {
+        LOG("endzone: frontend UI manager is not ready yet; will retry");
+        return;
+    }
+
+    const uintptr_t pc = engine::LocalPlayerController();
+    const uintptr_t action = engine::FindObject(
+        "/Script/FortniteUI.Default__FortAsyncAction_SetUIState", "FortAsyncAction_SetUIState");
+    if (!engine::IsLive(pc) || !engine::IsLive(action)) {
+        LOG("endzone: frontend UI restore waiting for controller/action (state %d); will retry", state);
+        return;
+    }
+
     struct {
         uintptr_t context;
         uint8_t state, pad[3];
         uintptr_t result;
     } p{ pc, 3 /*EFortUIState::FrontEnd*/ };
     Call(action, "/Script/FortniteUI.FortAsyncAction_SetUIState.SetUIState", &p);
-    if (p.result) Call(p.result, "/Script/Engine.BlueprintAsyncActionBase.Activate", nullptr);
-    LOG("endzone: the lobby UI was in state %d; switched it to FrontEnd", state);
+    if (engine::IsLive(p.result)) {
+        Call(p.result, "/Script/Engine.BlueprintAsyncActionBase.Activate", nullptr);
+        LOG("endzone: requested FrontEnd UI state from state %d; awaiting verification", state);
+    } else {
+        LOG("endzone: FrontEnd UI request did not produce an async action (state %d); will retry", state);
+    }
 }
 
 void __fastcall OnZoneCompleted(uintptr_t manager, void*, uint32_t) {
