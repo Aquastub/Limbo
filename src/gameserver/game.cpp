@@ -17,10 +17,15 @@
 #include "trace.h"
 #include <windows.h>
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <cwchar>
 #include <cstring>
 #include <functional>
+#include <mutex>
+#include <string>
 #include <vector>
 
 namespace game {
@@ -260,6 +265,106 @@ struct Zone {
 
 };
 Zone g_zone;
+// Replenishment is a free-roam collection round. The host owns the clock; teammate pickup totals
+// are relayed through the shared backend and published in two replicated FortGameState timer fields.
+constexpr int kReplenishmentGoal = 150;
+constexpr int kReplenishmentMarker = 1500;
+constexpr ULONGLONG kReplenishmentDurationMs = 15ULL * 60ULL * 1000ULL;
+constexpr int kReplenishmentVoteField = 0x2B4, kReplenishmentLeaveField = 0x3D4;
+struct ReplenishmentStock { int wood=0, stone=0, metal=0; };
+bool g_replenishmentRequested=false, g_replenishmentActive=false, g_replenishmentStartSent=false;
+uintptr_t g_replenishmentWorld=0;
+ULONGLONG g_replenishmentStartedAt=0, g_replenishmentNextReport=0, g_replenishmentNextPoll=0;
+std::string g_replenishmentHostAccount;
+ReplenishmentStock g_replenishmentLocal;
+std::atomic<int> g_replenishmentTeamTotal{0};
+
+int ReplenishmentJsonInt(const std::string& json,const char* key) {
+    const std::string token=std::string("\"")+key+"\":";
+    const auto at=json.find(token);
+    return at==std::string::npos ? -1 : std::atoi(json.c_str()+at+token.size());
+}
+
+int ReplenishmentLocalTotal() { return g_replenishmentLocal.wood+g_replenishmentLocal.stone+g_replenishmentLocal.metal; }
+
+void ReplenishmentReport() {
+    const auto pc=engine::LocalPlayerController();
+    const std::string account=backend::AccountId(pc);
+    if(g_replenishmentHostAccount.empty()||account.empty())return;
+    const std::string json="{\"hostAccountId\":\""+g_replenishmentHostAccount+
+        "\",\"accountId\":\""+account+
+        "\",\"wood\":"+std::to_string(g_replenishmentLocal.wood)+
+        ",\"stone\":"+std::to_string(g_replenishmentLocal.stone)+
+        ",\"metal\":"+std::to_string(g_replenishmentLocal.metal)+"}";
+    backend::Post(L"/fortnite/api/game/v2/ot65/replenishment/report",json,[](int status,const std::string&){
+        if(status!=200)LOG("replenishment: teammate progress report returned HTTP %d",status);
+    });
+}
+
+void ReplenishmentPickup(uintptr_t effect) {
+    if(!g_replenishmentActive||g_replenishmentWorld!=engine::World()||!engine::IsLive(effect))return;
+    constexpr int EffectItemDefinition=0x248, ActorOwner=0x5C, PickupEntry=0x250, EntryCount=0xC;
+    const auto definition=At<uint32_t>(effect,EffectItemDefinition);
+    if(!engine::IsA(definition,"FortResourceItemDefinition"))return;
+    std::string name=engine::Name(definition);
+    std::transform(name.begin(),name.end(),name.begin(),[](unsigned char c){return static_cast<char>(std::tolower(c));});
+    int* destination=nullptr;
+    if(name.find("wood")!=std::string::npos)destination=&g_replenishmentLocal.wood;
+    else if(name.find("stone")!=std::string::npos)destination=&g_replenishmentLocal.stone;
+    else if(name.find("metal")!=std::string::npos)destination=&g_replenishmentLocal.metal;
+    if(!destination)return;
+    const auto pickup=At<uint32_t>(effect,ActorOwner);
+    int count=engine::IsA(pickup,"FortPickup")?At<int32_t>(pickup,PickupEntry+EntryCount):0;
+    if(count<=0)count=10;
+    *destination=(std::min)(1000000,*destination+count);
+}
+
+void ReplenishmentActivateClient(uintptr_t gameState) {
+    if(g_replenishmentActive||!net::IsClient()||!engine::IsLive(gameState))return;
+    const int marker=At<int32_t>(gameState,kReplenishmentVoteField);
+    if(marker<kReplenishmentMarker||marker>kReplenishmentMarker+kReplenishmentGoal)return;
+    g_replenishmentActive=true;g_replenishmentWorld=engine::World();
+    g_replenishmentHostAccount=lobby::HostAccount();g_replenishmentLocal=ReplenishmentStock{};
+    g_replenishmentNextReport=0;
+    LOG("replenishment: joined host round; shared progress channel %s",g_replenishmentHostAccount.empty()?"unavailable":"ready");
+}
+
+void ReplenishmentStartHost(ULONGLONG now,uintptr_t gameState) {
+    g_replenishmentActive=true;g_replenishmentWorld=engine::World();g_replenishmentStartedAt=now;
+    g_replenishmentNextReport=0;g_replenishmentNextPoll=0;g_replenishmentStartSent=true;
+    g_replenishmentHostAccount=backend::AccountId(engine::LocalPlayerController());
+    g_replenishmentLocal=ReplenishmentStock{};g_replenishmentTeamTotal.store(0);
+    if(engine::IsLive(gameState)){At<int32_t>(gameState,kReplenishmentVoteField)=kReplenishmentMarker;At<int32_t>(gameState,kReplenishmentLeaveField)=900;}
+    if(!g_replenishmentHostAccount.empty()){
+        const std::string json="{\"hostAccountId\":\""+g_replenishmentHostAccount+"\"}";
+        backend::Post(L"/fortnite/api/game/v2/ot65/replenishment/start",json,[](int status,const std::string&){
+            if(status!=200)LOG("replenishment: couldn't open shared progress channel (HTTP %d)",status);
+        });
+    }else LOG("replenishment: host account ID unavailable; only local pickups can be counted");
+    LOG("replenishment: started; shared team quota %d, time limit 15:00",kReplenishmentGoal);
+}
+
+void ReplenishmentTick(ULONGLONG now,uintptr_t gameState) {
+    if(!g_replenishmentActive||g_replenishmentWorld!=engine::World()||endzone::Transitioning())return;
+    if(now>=g_replenishmentNextReport){g_replenishmentNextReport=now+1000;ReplenishmentReport();}
+    if(net::IsClient())return;
+    if(now>=g_replenishmentNextPoll&&!g_replenishmentHostAccount.empty()){
+        g_replenishmentNextPoll=now+1000;
+        const std::wstring path=L"/fortnite/api/game/v2/ot65/replenishment/state/"+std::wstring(g_replenishmentHostAccount.begin(),g_replenishmentHostAccount.end());
+        backend::Get(path,[](int status,const std::string& body){
+            if(status==200){const int total=ReplenishmentJsonInt(body,"total");if(total>=0)g_replenishmentTeamTotal.store((std::min)(kReplenishmentGoal,total));}
+        });
+    }
+    const int total=(std::min)(kReplenishmentGoal,(std::max)(g_replenishmentTeamTotal.load(),ReplenishmentLocalTotal()));
+    const ULONGLONG elapsed=now>=g_replenishmentStartedAt?now-g_replenishmentStartedAt:0;
+    const int secondsLeft=static_cast<int>(elapsed>=kReplenishmentDurationMs?0:(kReplenishmentDurationMs-elapsed+999)/1000);
+    if(engine::IsLive(gameState)){
+        At<int32_t>(gameState,kReplenishmentVoteField)=kReplenishmentMarker+total;
+        At<int32_t>(gameState,kReplenishmentLeaveField)=secondsLeft;
+    }
+    if(total>=kReplenishmentGoal)endzone::FinishReplenishment(true);
+    else if(elapsed>=kReplenishmentDurationMs)endzone::FinishReplenishment(false);
+}
 // Separate lightweight AI work from the 200ms mission maintenance tick.
 ULONGLONG g_nextDirectorWork=0;
 constexpr ULONGLONG kDirectorWorkMs=16;
