@@ -803,6 +803,7 @@ void OnEvent(int event, uintptr_t object, void* params) {
     }
     SyncWorld();
     if (net::IsClient()) {
+        if(event==kPickup)ReplenishmentActivateClient(engine::GameState());
         return;  // joined to a host: its server runs the zone
     }
     if(endzone::Transitioning()&&event!=kLeaveZone&&event!=kLeaveOutpost&&event!=kLeaveOutpostConfirmed&&event!=kHudZoneCompleted&&event!=kDeathEffects)return;
