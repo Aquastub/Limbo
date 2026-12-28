@@ -16,6 +16,7 @@
 namespace game {
 
 void Install();  // at startup, before any zone loads
+void RequestResupply();  // called when the dedicated Resupply theater tile is selected
 
 // ProcessEvent calls the mission code reacts to are recognised once per UFunction, by path (0 = none).
 int EventFor(const std::string& functionPath);
