@@ -2,6 +2,7 @@
 #include "engine.h"
 #include "log.h"
 #include "mission.h"
+#include "game.h"
 #include "trace.h"
 #include "memory.h"
 #include <windows.h>
@@ -38,6 +39,7 @@ constexpr int TheaterSize = 0xD0, TheaterUniqueId = 0xC;
 constexpr int TileZoneTheme = 0x254, TileMissionData = 0x2A4, MissionGeneratorRef = 0x30;
 constexpr int SoftPath = 0xC;  // TSoftObjectPtr/TSoftClassPtr: the path FString after the weak pointer and its tag
 constexpr int GeneratorMissionInfo = 0x424, GeneratorPrimaryMissionInfo = 0x40;  // UFortMissionGenerator (soft pointers)
+constexpr char kResupplyMissionGuid[] = "A4C1E7D24F2B4A0A9C8E6D1F3B5A7C20";
 
 // A zone theme's map in this client: the Temperate zones, the onboarding fort (the first mission, "help Ramirez") and
 // the four outposts. `playmission` names them by the short name.
@@ -314,6 +316,7 @@ bool OpenQuickMatch(int32_t minPower, int32_t maxPower) {
     if (!viewer) return false;
     std::vector<uintptr_t> tiles;
     for (uintptr_t tile : engine::FindAllA("FortTheaterMapTile")) {
+        if(ReadFString(tile+TileMissionData)==kResupplyMissionGuid)continue; // never include the custom mode in Quick Match
         std::string theme = PathOf(At<uint32_t>(tile, TileZoneTheme));
         bool mission = false;
         for (const auto& entry : kThemeMaps)
@@ -345,6 +348,7 @@ void __fastcall ExecStartMatchmaking(uintptr_t context, void*, void* stack, void
     // Play on the Quick Match hex (BP_Hex_CriticalMission, no mission of its own) comes here too, not through
     // StartCriticalMission: a random mission, as there. The game's own search never finds a server ("Releasing Lock").
     if (OpenSelected() || OpenQuickMatch(0, 0)) {
+        if(g_mission==kResupplyMissionGuid)game::RequestResupply();
         Finish(stack);
         StartLaunchScreen(context);
         return;
@@ -358,6 +362,7 @@ void __fastcall StartCriticalMission(uintptr_t context, void*, int32_t minPower,
         return;
     }
     if (OpenSelected() || OpenQuickMatch(minPower, maxPower)) {
+        if(g_mission==kResupplyMissionGuid)game::RequestResupply();
         StartLaunchScreen(context);
         return;
     }
@@ -917,11 +922,17 @@ void PlayFromTab(const std::string& part) {
     uintptr_t chosen = 0;
     std::string generators;
     for (uintptr_t tile : engine::FindAllA("FortTheaterMapTile")) {
+        std::string mission = ReadFString(tile + TileMissionData);
         std::string generator = ReadFString(tile + TileMissionData + MissionGeneratorRef + SoftPath);
         if (generator.empty()) continue;
         std::string name = generator.substr(generator.rfind('.') + 1);
         if (generators.find(" " + name) == std::string::npos) generators += " " + name;
-        if (!chosen && (part.empty() || generator.find(part) != std::string::npos)) chosen = tile;
+        if (!chosen && ((part=="Resupply" && mission==kResupplyMissionGuid) ||
+                        (part!="Resupply" && (part.empty() || generator.find(part) != std::string::npos)))) chosen = tile;
+    }
+    if (!chosen && part=="Resupply") {
+        LOG("lobby: the dedicated Resupply tile is not present on the current theater map");
+        return;
     }
     if (!chosen) {
         // The theater map fills in once the Play tab is open: without it, the same launch screen for Close the Gate in
