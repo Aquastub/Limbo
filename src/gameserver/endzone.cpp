@@ -60,6 +60,7 @@ struct State {
     float deathPosition[3]{}; bool haveDeathPosition=false, beginDeathVisual=false, voidDeath55=false;
     ULONGLONG deathAt = 0, deathVisualUntil=0;
     bool won = false, leaveRequested = false, hudShown = false, hudFallbackDone = false, watchdogDone = false, travelFallbackDone = false;
+    bool replenishment = false;  // custom result: suppress normal mission rewards and retain a replicated result marker
     bool mouseDown = true;  // a press counts only after a release was seen on the results screen
     int32_t secondsLeft = 0;
     int confirmedDefense=0; // only the native successful primary mission notification or actual defended actor
@@ -162,8 +163,10 @@ void SendHome(uintptr_t pc) {
 void ShowResults(ULONGLONG now) {
     uintptr_t pc = engine::LocalPlayerController(), gameState = engine::GameState();
     g_state.stage=kResults;g_state.resultsAt=now;g_state.secondsLeft=kCountdown;g_state.nextSecond=now+1000;
-    if (engine::IsLive(pc)) ReportMission(pc);
-    for (uintptr_t joined : net::JoinedControllers()) if(engine::IsLive(joined))ReportMission(joined);  // every player's rewards, by account
+    if (!g_state.replenishment) {
+        if (engine::IsLive(pc)) ReportMission(pc);
+        for (uintptr_t joined : net::JoinedControllers()) if(engine::IsLive(joined))ReportMission(joined);  // every player's rewards, by account
+    }
     if (!engine::IsLive(pc) || !engine::IsLive(gameState) || !engine::IsA(gameState, "FortGameStateZone")) {
         LOG("endzone: no Zone game state; skipping the results screen");
         g_state.stage = kResults;
@@ -177,7 +180,7 @@ void ShowResults(ULONGLONG now) {
     // After the switch, which resets the vote timer; the countdown is kept here and only shown through these fields.
     g_state.secondsLeft = kCountdown;
     At<int32_t>(gameState, GameStateVoteTimeLeft) = kCountdown;
-    At<int32_t>(gameState, GameStateLeaveTimeLeft) = kCountdown;
+    At<int32_t>(gameState, GameStateLeaveTimeLeft) = g_state.replenishment ? (g_state.won ? -150 : -151) : kCountdown;
     g_state.stage = kResults;
     g_state.resultsAt = now;
     g_state.nextSecond = now + 1000;
@@ -335,6 +338,14 @@ bool PrimaryResult(uintptr_t manager, bool* won, uint8_t* guid) {
 void ClientCheck() {
     uintptr_t world = engine::World(), gameState = engine::GameState(), pc = engine::LocalPlayerController();
     if (!pc || world == g_clientReportWorld || !engine::IsA(gameState, "FortGameStateZone")) return;
+    const int32_t customResult = At<int32_t>(gameState, GameStateLeaveTimeLeft);
+    if (At<uint8_t>(gameState, GameStateGameplayState) == 2 && (customResult == -150 || customResult == -151)) {
+        g_clientReportWorld = world;
+        uint8_t guid[16] = {};
+        WriteRewardReport(pc, customResult == -150, guid);
+        LOG("endzone: host Replenishment result received (%s)", customResult == -150 ? "victory" : "defeat");
+        return;
+    }
     bool won = false;
     uint8_t guid[16] = {};
     if (!PrimaryResult(At<uint32_t>(gameState, GameStateMissionManager), &won, guid)) return;
@@ -771,7 +782,7 @@ void OnWorldTick() {
             uintptr_t gameState = engine::GameState();
             if (engine::IsA(gameState, "FortGameStateZone")) {
                 At<int32_t>(gameState, GameStateVoteTimeLeft) = left;
-                At<int32_t>(gameState, GameStateLeaveTimeLeft) = left;
+                if (!g_state.replenishment) At<int32_t>(gameState, GameStateLeaveTimeLeft) = left;
             }
             if (left <= 0) Leave(now);
         }
@@ -810,6 +821,17 @@ void Finish(bool won) {
     g_state.endAt = GetTickCount64();
     g_state.stage = kIdle;
     g_active = true;
+}
+
+void FinishReplenishment(bool won) {
+    if (!IsZone() || g_state.stage != kIdle || g_state.endAt) return;
+    g_state.replenishment = true;
+    g_state.won = won;
+    g_state.world = engine::World();
+    g_state.endAt = GetTickCount64();
+    g_state.stage = kIdle;
+    g_active = true;
+    LOG("endzone: Replenishment %s", won ? "completed" : "time expired");
 }
 
 void RequestLeave() {
