@@ -335,7 +335,7 @@ void ReplenishmentStartHost(ULONGLONG now,uintptr_t gameState) {
     g_replenishmentLocal=ReplenishmentStock{};g_replenishmentTeamTotal.store(0);
     if(engine::IsLive(gameState)){At<int32_t>(gameState,kReplenishmentVoteField)=kReplenishmentMarker;At<int32_t>(gameState,kReplenishmentLeaveField)=900;}
     if(!g_replenishmentHostAccount.empty()){
-        const std::string json="{\"hostAccountId\":\""+g_replenishmentHostAccount+"\"}";
+        const std::string json="{\"hostAccountId\":\""+g_replenishmentHostAccount+"\",\"accountId\":\""+g_replenishmentHostAccount+"\"}";
         backend::Post(L"/fortnite/api/game/v2/ot65/replenishment/start",json,[](int status,const std::string&){
             if(status!=200)LOG("replenishment: couldn't open shared progress channel (HTTP %d)",status);
         });
