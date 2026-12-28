@@ -126,7 +126,8 @@ void Dispatch(const std::wstring& path, std::function<void()> job) {
         path.find(L"/ot65/zone/leave") != std::wstring::npos ||
         path.find(L"/ot65/mission/end") != std::wstring::npos ||
         path.find(L"/ot65/outpost/") != std::wstring::npos ||
-        path.find(L"/ot65/region-access/") != std::wstring::npos;
+        path.find(L"/ot65/region-access/") != std::wstring::npos ||
+        path.find(L"/ot65/replenishment/") != std::wstring::npos;
     if (ordered) { static auto* queue = new ProfileQueue; queue->Submit(std::move(job)); }
     else std::thread(std::move(job)).detach();
 }
