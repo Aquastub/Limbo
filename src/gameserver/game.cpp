@@ -271,11 +271,6 @@ constexpr ULONGLONG kReplenishmentDurationMs = 10ULL * 60ULL * 1000ULL;
 constexpr int kReplenishmentVoteField = 0x2B4, kReplenishmentLeaveField = 0x3D4;
 bool g_replenishmentRequested=false, g_replenishmentActive=false;
 
-void RequestResupply() {
-    if(g_replenishmentRequested||g_replenishmentActive)return;
-    g_replenishmentRequested=true;
-    LOG("resupply: selected from the Stonewood map; waiting for zone startup");
-}
 uintptr_t g_replenishmentWorld=0;
 ULONGLONG g_replenishmentStartedAt=0;
 
@@ -665,6 +660,12 @@ void Advance(ULONGLONG now) {
     }
 }
 }  // namespace
+
+void RequestResupply() {
+    if(g_replenishmentRequested||g_replenishmentActive)return;
+    g_replenishmentRequested=true;
+    LOG("resupply: selected from the Stonewood map; waiting for zone startup");
+}
 
 void Install() {
     zone::Install();
