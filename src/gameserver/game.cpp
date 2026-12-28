@@ -17,7 +17,6 @@
 #include "trace.h"
 #include <windows.h>
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <cctype>
 #include <cmath>
@@ -25,7 +24,6 @@
 #include <cwchar>
 #include <cstring>
 #include <functional>
-#include <mutex>
 #include <string>
 #include <vector>
 
@@ -273,7 +271,7 @@ constexpr int kReplenishmentMarker = 1500;
 constexpr ULONGLONG kReplenishmentDurationMs = 15ULL * 60ULL * 1000ULL;
 constexpr int kReplenishmentVoteField = 0x2B4, kReplenishmentLeaveField = 0x3D4;
 struct ReplenishmentStock { int wood=0, stone=0, metal=0; };
-bool g_replenishmentRequested=false, g_replenishmentActive=false, g_replenishmentStartSent=false;
+bool g_replenishmentRequested=false, g_replenishmentActive=false;
 uintptr_t g_replenishmentWorld=0;
 ULONGLONG g_replenishmentStartedAt=0, g_replenishmentNextReport=0, g_replenishmentNextPoll=0;
 std::string g_replenishmentHostAccount;
@@ -332,7 +330,7 @@ void ReplenishmentActivateClient(uintptr_t gameState) {
 
 void ReplenishmentStartHost(ULONGLONG now,uintptr_t gameState) {
     g_replenishmentActive=true;g_replenishmentWorld=engine::World();g_replenishmentStartedAt=now;
-    g_replenishmentNextReport=0;g_replenishmentNextPoll=0;g_replenishmentStartSent=true;
+    g_replenishmentNextReport=0;g_replenishmentNextPoll=0;
     g_replenishmentHostAccount=backend::AccountId(engine::LocalPlayerController());
     g_replenishmentLocal=ReplenishmentStock{};g_replenishmentTeamTotal.store(0);
     if(engine::IsLive(gameState)){At<int32_t>(gameState,kReplenishmentVoteField)=kReplenishmentMarker;At<int32_t>(gameState,kReplenishmentLeaveField)=900;}
@@ -416,7 +414,7 @@ void SyncWorld() {
     const int32_t serial=index>=0&&index<ue::g.maxObjects?mem::ReadOr<int32_t>(ue::g.objects+static_cast<uintptr_t>(index)*ue::g.objectItemSize+8):0;
     if (world == g_zone.world && index==g_zone.worldIndex && serial==g_zone.worldSerial) return;
     if(g_replenishmentWorld && g_replenishmentWorld!=world){
-        g_replenishmentActive=false;g_replenishmentWorld=0;g_replenishmentRequested=false;g_replenishmentStartSent=false;
+        g_replenishmentActive=false;g_replenishmentWorld=0;g_replenishmentRequested=false;
         g_replenishmentHostAccount.clear();g_replenishmentLocal=ReplenishmentStock{};g_replenishmentTeamTotal.store(0);
         g_replenishmentStartedAt=g_replenishmentNextReport=g_replenishmentNextPoll=0;
     }
@@ -1130,6 +1128,7 @@ bool Command(const std::string& cmd, const std::string& arg) {
             g_replenishmentRequested=true;
             LOG("replenishment: opening the Gate launch screen; invite teammates before launching");
             lobby::PlayFromTab("Gate");
+            if(!lobby::LaunchPending()){g_replenishmentRequested=false;LOG("replenishment: couldn't open the launch screen; open the Play tab and try again");}
         });
     } else if (cmd == "director") {
         g_queue.push_back([] { director::Spawn(); });
