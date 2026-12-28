@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstdlib>
 #include <cwchar>
@@ -414,6 +415,11 @@ void SyncWorld() {
     const int32_t index=world?mem::ReadOr<int32_t>(world+ue::obj::Index,-1):-1;
     const int32_t serial=index>=0&&index<ue::g.maxObjects?mem::ReadOr<int32_t>(ue::g.objects+static_cast<uintptr_t>(index)*ue::g.objectItemSize+8):0;
     if (world == g_zone.world && index==g_zone.worldIndex && serial==g_zone.worldSerial) return;
+    if(g_replenishmentWorld && g_replenishmentWorld!=world){
+        g_replenishmentActive=false;g_replenishmentWorld=0;g_replenishmentRequested=false;g_replenishmentStartSent=false;
+        g_replenishmentHostAccount.clear();g_replenishmentLocal=ReplenishmentStock{};g_replenishmentTeamTotal.store(0);
+        g_replenishmentStartedAt=g_replenishmentNextReport=g_replenishmentNextPoll=0;
+    }
     if(g_zone.world){std::lock_guard<std::recursive_mutex> guard(engine::Lock());g_queue.clear();g_damagedBuildings.clear();}
     LOG("return41: world state reset %08X -> %08X",static_cast<unsigned>(g_zone.world),static_cast<unsigned>(world));
     g_zone = Zone{};g_zone.worldIndex=index;g_zone.worldSerial=serial;
@@ -547,7 +553,7 @@ void AdvanceDayClock(uintptr_t pc, uintptr_t state, ULONGLONG now) {
 // Called only on the game thread, under Tick's reentry guard. 16ms is a wall-clock
 // rate limit, not a guarantee of one invocation per rendered frame.
 void DirectorWork(ULONGLONG now, uint8_t gameplayState) {
-    if(endzone::Transitioning()||endzone::DeathPresentation()||gameplayState==2||gameplayState==4)return;
+    if(g_replenishmentRequested||g_replenishmentActive||endzone::Transitioning()||endzone::DeathPresentation()||gameplayState==2||gameplayState==4)return;
     if(g_zone.missionLoaded && now<g_nextDirectorWork)return;
     g_nextDirectorWork=now+kDirectorWorkMs;
     const bool alarmAllowed=g_zone.missionLoaded && gameplayState!=2 && gameplayState!=4;
@@ -568,7 +574,7 @@ void Advance(ULONGLONG now) {
     debugstore::Tick();
     legacytts::Tick(engine::World(),engine::IsA(engine::GameMode(),"FortGameModeFrontEnd")&&!lobby::LaunchPending());
     director::Check();
-    if(IsZone(engine::GameMode()))director::KeepHusks34();
+    if(IsZone(engine::GameMode())&&!g_replenishmentActive&&!g_replenishmentRequested)director::KeepHusks34();
     uintptr_t pc = engine::LocalPlayerController();
     EnsureConsole(pc);
     const auto worldBeforeLobby=engine::World();
@@ -612,7 +618,7 @@ void Advance(ULONGLONG now) {
             g_zone.pawnSince = 0;
             player::Setup(pc, pawn);
             inventory::PrepareStarterRecipe();
-            if (!Tutorial() && !Outpost()) director::PreloadRoamers();  // the loading screen is still up
+            if (!Tutorial() && !Outpost() && !g_replenishmentRequested && !g_replenishmentActive) director::PreloadRoamers();  // the loading screen is still up
         }
     }
     Mark("the player's setup");
@@ -649,7 +655,7 @@ void Advance(ULONGLONG now) {
     Mark("the player");
 
     // 2. The AI director, once the match runs; it gets WorldReady on the world manager's next Running tick.
-    if (g_on.director && g_zone.inProgress && !g_zone.directorRequested) {
+    if (g_on.director && !g_replenishmentRequested && !g_replenishmentActive && g_zone.inProgress && !g_zone.directorRequested) {
         g_zone.directorRequested = true;
         g_zone.directorAt = now;
         director::Spawn();
@@ -658,7 +664,7 @@ void Advance(ULONGLONG now) {
         g_zone.directorReadyLogged = true;
         LOG("game: the AI director got WorldReady; its encounter timer runs");
     }
-    if (gameplayState != 2 && gameplayState != 4) AdvanceDayClock(pc,gameState,now);
+    if (!g_replenishmentActive && !g_replenishmentRequested && gameplayState != 2 && gameplayState != 4) AdvanceDayClock(pc,gameState,now);
     Mark("AI setup and day clock");
     DirectorWork(now,gameplayState);
 
@@ -667,22 +673,28 @@ void Advance(ULONGLONG now) {
     uintptr_t worldManager = gameState ? At<uint32_t>(gameState, GameStateWorldManager) : 0;
     bool running = worldManager && At<uint8_t>(worldManager, WorldManagerState) == 5;
     if (running && !g_zone.runningSince) g_zone.runningSince = now;
-    if (g_on.director && g_zone.runningSince && now - g_zone.runningSince > kRunningWaitMs) AdvanceNavigation(now);
-    bool directorSettled = !g_on.director || director::Ready() || (g_zone.directorAt && now - g_zone.directorAt > kDirectorWaitMs);
-    bool navigationSettled = !g_on.director || g_zone.navigationReady;
+    if (g_on.director && !g_replenishmentRequested && !g_replenishmentActive && g_zone.runningSince && now - g_zone.runningSince > kRunningWaitMs) AdvanceNavigation(now);
+    bool directorSettled = g_replenishmentRequested || g_replenishmentActive || !g_on.director || director::Ready() || (g_zone.directorAt && now - g_zone.directorAt > kDirectorWaitMs);
+    bool navigationSettled = g_replenishmentRequested || g_replenishmentActive || !g_on.director || g_zone.navigationReady;
     if (g_on.autostart && !g_zone.missionLoaded && g_zone.inProgress && g_zone.runningSince &&
         now - g_zone.runningSince > kRunningWaitMs && (g_zone.setupPawn || !g_on.player) && directorSettled &&
         navigationSettled) {
         g_zone.missionLoaded = true;
-        if (g_on.director && !director::Ready()) LOG("game: starting the mission without a ready AI director");
-        std::wstring chosen = lobby::MissionInfo();  // the Play tab's mission, else Close the Gate
-        LoadMission(chosen.empty() ? std::wstring(kDefaultMission) : chosen);
-        if (Outpost()) { objectives::LinkOutpost(); loadout::RestoreOutpostBuilds(engine::LocalPlayerController()); }
-        lobby::ForgetMission();
-        // The husks outside the objective too, now that their spawn queries have a navmesh.
-        if (g_on.director && director::Ready() && !Tutorial() && !Outpost()) {
-            director::StartAmbient();
-            director::WarmNavigation();
+        if (g_replenishmentRequested && !net::IsClient()) {
+            g_replenishmentRequested = false;
+            ReplenishmentStartHost(now,gameState);
+            lobby::ForgetMission();
+        } else {
+            if (g_on.director && !director::Ready()) LOG("game: starting the mission without a ready AI director");
+            std::wstring chosen = lobby::MissionInfo();  // the Play tab's mission, else Close the Gate
+            LoadMission(chosen.empty() ? std::wstring(kDefaultMission) : chosen);
+            if (Outpost()) { objectives::LinkOutpost(); loadout::RestoreOutpostBuilds(engine::LocalPlayerController()); }
+            lobby::ForgetMission();
+            // The husks outside the objective too, now that their spawn queries have a navmesh.
+            if (g_on.director && !g_replenishmentActive && director::Ready() && !Tutorial() && !Outpost()) {
+                director::StartAmbient();
+                director::WarmNavigation();
+            }
         }
     }
     Mark("the navmesh and the mission's start");
@@ -691,6 +703,8 @@ void Advance(ULONGLONG now) {
         if (net::Host(0)) net::Open();
     }
     net::Advance(now);
+    ReplenishmentActivateClient(gameState);
+    ReplenishmentTick(now,gameState);
     Mark("co-op");
     static ULONGLONG nextOutpostCheck = 0;
     if (g_zone.missionLoaded && Outpost() && now >= nextOutpostCheck) {
@@ -786,6 +800,21 @@ static void DrawLegacyClock32(uintptr_t hud,uintptr_t eventFn,void* params){
     const float scale=(std::max)(1.f,h/900.f)*1.25f,x=w*.44f,y=h*.065f;
     draw(hud,&str,{0.f,0.f,0.f,.85f},x+1.5f,y+1.5f,0,scale,false);
     draw(hud,&str,phase==3?LinearColor{.75f,.85f,1.f,1.f}:LinearColor{1.f,.94f,.75f,1.f},x,y,0,scale,false);
+    const int replenishmentMarker=At<int32_t>(state,kReplenishmentVoteField);
+    if(replenishmentMarker>=kReplenishmentMarker&&replenishmentMarker<=kReplenishmentMarker+kReplenishmentGoal){
+        static wchar_t replenishmentText[80]{};static int lastCollected=-1,lastRemaining=-1;static String32 replenishmentString{};
+        const int collected=replenishmentMarker-kReplenishmentMarker;
+        const int remaining=(std::max)(0,At<int32_t>(state,kReplenishmentLeaveField));
+        if(collected!=lastCollected||remaining!=lastRemaining){
+            const int n=std::swprintf(replenishmentText,80,L"Replenishment  %d/150  %02d:%02d",collected,remaining/60,remaining%60);
+            if(n>0&&n<80){replenishmentString={static_cast<uint32_t>(reinterpret_cast<uintptr_t>(replenishmentText)),n+1,n+1};lastCollected=collected;lastRemaining=remaining;}
+        }
+        if(replenishmentString.data){
+            const float rx=w*.31f,ry=h*.115f;
+            draw(hud,&replenishmentString,{0.f,0.f,0.f,.85f},rx+1.5f,ry+1.5f,0,scale,false);
+            draw(hud,&replenishmentString,{1.f,.94f,.75f,1.f},rx,ry,0,scale,false);
+        }
+    }
     static uintptr_t lastWorld=0;if(lastWorld!=world){lastWorld=world;LOG("clock34: first mission HUD draw submitted (%dx%d, native time=%d, missionLoaded=%d)",w,h,clockKnown,g_zone.missionLoaded);}
     if(director::TakerNoticeVisible35()){
         static String32 notice{static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ot35::MarkNotice)),static_cast<int32_t>(sizeof(ot35::MarkNotice)/sizeof(wchar_t)),static_cast<int32_t>(sizeof(ot35::MarkNotice)/sizeof(wchar_t))};
@@ -838,7 +867,10 @@ void OnEvent(int event, uintptr_t object, void* params) {
         return;
     }
     SyncWorld();
-    if (net::IsClient()) return;  // joined to a host: its server runs the zone
+    if (net::IsClient()) {
+        if(event==kPickup){ReplenishmentActivateClient(engine::GameState());ReplenishmentPickup(object);}
+        return;  // joined to a host: its server runs the zone
+    }
     if(endzone::Transitioning()&&event!=kLeaveZone&&event!=kLeaveOutpost&&event!=kLeaveOutpostConfirmed&&event!=kHudZoneCompleted&&event!=kDeathEffects)return;
     if(endzone::DeathPresentation()&&(event==kPickup||event==kExecuteItem||event==kRestartPlayer))return;
     switch (event) {
@@ -867,6 +899,7 @@ void OnEvent(int event, uintptr_t object, void* params) {
         player::OnHudEnterState();
         break;
     case kPickup:
+        ReplenishmentPickup(object);
         player::OnPickup(object);
         break;
     case kExecuteItem:
@@ -1090,6 +1123,14 @@ bool Command(const std::string& cmd, const std::string& arg) {
         g_queue.push_back([] {otsafety::AlarmNotice();});
     } else if (cmd == "play") {
         trace::Execute(std::string("travel ") + kPlayUrl);
+    } else if (cmd == "replenishment") {
+        g_queue.push_back([] {
+            if(!engine::IsA(engine::GameMode(),"FortGameModeFrontEnd")){LOG("replenishment: start this mode from Homebase");return;}
+            if(g_replenishmentRequested||g_replenishmentActive){LOG("replenishment: a round is already queued or active");return;}
+            g_replenishmentRequested=true;
+            LOG("replenishment: opening the Gate launch screen; invite teammates before launching");
+            lobby::PlayFromTab("Gate");
+        });
     } else if (cmd == "director") {
         g_queue.push_back([] { director::Spawn(); });
     } else if (cmd == "nav") {
