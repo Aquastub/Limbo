@@ -125,6 +125,7 @@ struct Lobby {
     std::string address;  // the host's zone, once announced
 };
 Lobby g_lobby;  // game thread; the UI's calls only set flags
+std::string g_joinedHostAccount;  // retained after a teammate joins the host
 
 // Co-op: the launch screen is shared through the backend (ot65/lobby/...). Play opens one there with this player's
 // mission and clock, or puts the player on another player's open one (their mission, the same clock), or answers with
@@ -578,6 +579,7 @@ void AdvanceLobby(uint64_t now) {
         g_lobby.answered = true;
         if (shared.answer == 4) return LeaveLaunchScreen(context, "mission unavailable or region locked");
         if (shared.answer == 3 && !shared.address.empty()) {  // another player's game runs: join it instead
+            if (!shared.host.empty()) g_joinedHostAccount = shared.host;
             Broadcast(context, OnLobbyTimeExpired, params);
             if(!stillHere())return;
             g_queuedWorld=world;g_queuedAt=now;
@@ -594,6 +596,7 @@ void AdvanceLobby(uint64_t now) {
         if (shared.answer == 1 || shared.answer == 2) {
             g_lobby.host = shared.host;
             g_lobby.member = shared.answer == 2;
+            if (g_lobby.member) g_joinedHostAccount = shared.host;
             g_lobby.players = shared.players;
             LOG("lobby: %s", g_lobby.member ? ("on " + shared.host + "'s launch screen (" + std::to_string(shared.players) +
                                                " players): their mission and clock; their zone is joined when it launches").c_str()
@@ -831,6 +834,7 @@ bool Install() {
 }
 
 bool LaunchPending(){return g_lobby.active||!g_travel.empty()||(g_queuedWorld&&g_queuedWorld==engine::World()&&GetTickCount64()-g_queuedAt<15000); }
+std::string HostAccount(){return g_joinedHostAccount;}
 void Advance(uint64_t now) {
     EnforceZoneRequirements();
     RefreshRegion(now);
