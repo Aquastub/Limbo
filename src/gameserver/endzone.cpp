@@ -44,7 +44,7 @@ constexpr int VtSetGameplayState = 0x320;      // AFortGameState (uint8), ret 4
 constexpr int PlayerControllerPlayer = 0x288;  // UFortLocalPlayer
 constexpr int LocalPlayerRewardActivities = 0x10C + 0x24;  // CachedRewardReport.RewardActivities
 constexpr int ActivitySize = 0x4C, ActivityGuid = 0x4, ActivityTitle = 0x14, ActivityDescription = 0x20, ActivityResult = 0x48;
-constexpr ULONGLONG kResultsDelayMs = 3000, kHudFallbackMs = 1000, kWatchdogMs = 6000, kFrontendUiMs = 10000;
+constexpr ULONGLONG kResultsDelayMs = 3000, kHudFallbackMs = 1000, kWatchdogMs = 6000, kFrontendUiMs = 10000, kReturnLoadingTimeoutMs = 30000;
 constexpr ULONGLONG kClickGraceMs = 2000;  // a click this soon after the results appear is still the fight's
 constexpr int kCountdown = 30;
 
@@ -732,7 +732,13 @@ void ObserveReturnLoading(bool worldTick){
     if(!ReturnLoading())return;
     const auto world=engine::World();
     if(world!=g_returnCandidate41){g_returnCandidate41=world;g_returnGate41.Reset();LOG("return41: loading barrier entered for world %08X",static_cast<unsigned>(world));}
-    static ULONGLONG next=0;const auto now=GetTickCount64();if(now<next)return;next=now+100;
+    const auto now=GetTickCount64();
+    if(now-g_returnedAt>=kReturnLoadingTimeoutMs){
+        g_returnGate41.released=true;
+        LOG("return41: loading barrier timed out after 30 seconds; releasing frontend restoration");
+        return;
+    }
+    static ULONGLONG next=0;if(now<next)return;next=now+100;
     const auto mode=engine::GameMode(),state=engine::GameState(),pc=engine::LocalPlayerController();
     const auto level=mem::ReadOr<uint32_t>(pc+ue::obj::Outer);
     const bool currentController=level&&mem::ReadOr<uint32_t>(level+ue::obj::Outer)==world;
