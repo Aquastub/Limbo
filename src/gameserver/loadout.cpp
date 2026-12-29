@@ -154,6 +154,7 @@ std::map<uintptr_t, uint64_t> g_nextAutoSave;            // by controller
 // The ability systems the heroes' stats and kits went into, with their player's controller (forgotten when they leave).
 std::map<uintptr_t, uintptr_t> g_statsAbilitySystems;
 std::map<uintptr_t, uintptr_t> g_kitsAbilitySystems;
+std::map<uintptr_t, uint8_t> g_originalJumpStaminaCost; // restore a controller's mode if its hero changes
 // A controller's pawn class, resolved from its lobby hero before it spawns (0: the zone's default); the spawn reads it.
 std::map<uintptr_t, uintptr_t> g_pawnClasses;  // game thread
 
@@ -525,6 +526,34 @@ uintptr_t __fastcall DefaultPawnClass(uintptr_t gameMode, void*, uintptr_t contr
 // The controller belongs to this copy of the game (its UPlayer is a ULocalPlayer, not a joined player's connection).
 bool IsLocal(uintptr_t pc) {
     return pc && engine::IsA(At<uint32_t>(pc, PcPlayer), "LocalPlayer");
+}
+
+// The Ninja's double-jump stamina charge is controlled by the controller's EFortJumpStaminaCost mode.
+// None (0) disables jump-triggered stamina charges without enabling the global infinite-stamina cheat.
+void ConfigureNinjaJumpStamina(uintptr_t pc, uintptr_t heroType) {
+    static int offset = [] {
+        uintptr_t cls = engine::FindClass("/Script/FortniteGame.FortPlayerController");
+        uintptr_t property = engine::FindPropertyOn(cls, "JumpStaminaCost");
+        if (!property || !engine::IsA(property, "ByteProperty")) return -1;
+        return At<int32_t>(property, 0x3C); // UProperty::Offset_Internal
+    }();
+    if (!pc || offset < 0) return;
+
+    uintptr_t pawnClass = HeroPawnClass(heroType);
+    const bool ninja = pawnClass && engine::Name(pawnClass).find("Ninja") != std::string::npos;
+    auto original = g_originalJumpStaminaCost.find(pc);
+    if (ninja) {
+        if (original == g_originalJumpStaminaCost.end())
+            g_originalJumpStaminaCost.emplace(pc, At<uint8_t>(pc, offset));
+        if (At<uint8_t>(pc, offset) != 0) {
+            At<uint8_t>(pc, offset) = 0; // EFortJumpStaminaCost::None
+            LOG("loadout: Ninja jump stamina cost disabled (EFortJumpStaminaCost::None); sprint stamina is unchanged");
+        }
+    } else if (original != g_originalJumpStaminaCost.end()) {
+        At<uint8_t>(pc, offset) = original->second;
+        g_originalJumpStaminaCost.erase(original);
+        LOG("loadout: restored the controller's original jump stamina cost");
+    }
 }
 
 // The base attributes from the hero pawn class's stats row, as base values, as the server's spawn set them.
@@ -1276,6 +1305,7 @@ void ApplyStats(uintptr_t pc, uintptr_t pawn) {
     uintptr_t ps = At<uint32_t>(pc, PcPlayerState);
     LOG("loadout: stats before the hero: %s (the pawn's ability system is %sthe player state's)", player::StatLine(pc, pawn).c_str(),
         ps && At<uint32_t>(ps, PlayerStateAbilitySystem) == abilitySystem ? "" : "not ");
+    ConfigureNinjaJumpStamina(pc, heroType);
     InitBaseStats(pc, pawn, heroType);
     LOG("loadout: stats with the base: %s", player::StatLine(pc, pawn).c_str());
     // The hero's four stats, then what they map onto. The hero item is this copy's own profile's: a joined player's
