@@ -931,6 +931,25 @@ struct CallInfo {
 static CallInfo OnCall(uintptr_t object, uintptr_t function, void* params) {
     NamedInfo& fn = Lookup(g_functions, function, true);
     CallInfo info{ fn.readyCheck, fn.event, fn.muzzle };
+
+    // Capture the actual integer delivered by the score HUD event. Resolve the parameter by
+    // reflection instead of assuming a hard-coded UFunction parameter offset.
+    if (params && (fn.name.find("OnScoreChanged") != std::string::npos ||
+                   fn.name.find("OnScoreStatChanged") != std::string::npos ||
+                   fn.name.find("EndPrimaryMission") != std::string::npos)) {
+        for (uintptr_t field = mem::ReadOr<uint32_t>(function + 0x24); field;
+             field = mem::ReadOr<uint32_t>(field + 0x1C)) {
+            if (ue::ClassName(field) != "IntProperty") continue;
+            int offset = mem::ReadOr<int32_t>(field + 0x3C);
+            int32_t value = mem::ReadOr<int32_t>(reinterpret_cast<uintptr_t>(params) + offset);
+            std::string parameter = ue::ObjectName(field);
+            if (parameter == "NewTotalScore" || parameter == "NumMissionPoints" ||
+                fn.name.find("OnScoreStatChanged") != std::string::npos) {
+                LOG("score probe: %s on %s: %s=%d (param +0x%X)",
+                    fn.name.c_str(), ue::FullName(object).c_str(), parameter.c_str(), value, offset);
+            }
+        }
+    }
     if (fn.calls++ == 0 && g_seen) {
         uintptr_t cls = mem::ReadOr<uint32_t>(object + ue::obj::Class);
         fprintf(g_seen, "%s  (on %s)\n", fn.name.c_str(), ue::ObjectName(cls).c_str());
