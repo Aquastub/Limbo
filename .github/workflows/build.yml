@@ -4,7 +4,7 @@ name: Build
 
 on:
   push:
-    branches: [main, port/fortress-full-feature-set]
+    branches: [main, port/fortress-full-feature-set, feature/single-player-edition-phase1]
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
