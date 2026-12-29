@@ -25,7 +25,7 @@ uintptr_t GameState();
 uintptr_t LocalPlayerController();
 uintptr_t PawnOf(uintptr_t controller);  // FortPlayerController.MyFortPawn, else Controller.Pawn
 
-// Found objects are cached by path, misses are not: use these for native classes, functions and default objects,
+// Found objects are cached by path, misses are briefly throttled: use these for native classes, functions and default objects,
 // and Load for assets.
 uintptr_t FindObject(const std::string& path, const char* className);
 uintptr_t FindFunction(const std::string& path);

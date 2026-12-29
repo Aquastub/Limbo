@@ -1,14 +1,35 @@
+#include "feedback53.h"
+#include "void55_policy.h"
+#include "gadget54.h"
 #include "game.h"
+#include "debugstore.h"
+#include "legacy_voice.h"
+#include "backend.h"
 #include "engine.h"
+#include "ue.h"
+#include "restoration_assets.h"
+#include "director_safety.h"
+#include "taker35_policy.h"
+#include "reflected_bool.h"
 #include "log.h"
 #include "mission.h"
+#include "memory.h"
 #include "trace.h"
 #include <windows.h>
 #include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <cmath>
+#include <cstdlib>
+#include <cwchar>
+#include <cstring>
 #include <functional>
+#include <string>
 #include <vector>
 
 namespace game {
+static thread_local bool g_clockNotice52=false;
+bool SuppressClockDebug52(){return g_clockNotice52;}
 Switches g_on;
 }
 
@@ -115,6 +136,12 @@ uintptr_t __fastcall ChoosePlayerStart(uintptr_t gameMode, void*, uintptr_t cont
         gameMode, controller);
     return start || !game::g_on.zone ? start : FallbackSpawn(gameMode);
 }
+// Original AFortGameMode::RestartPlayer (net.cpp: slot +0x3DC, file VA 00708A90).
+// FortGameMode vtable base 02704B00 follows from its verified slot 120 at 02704CE0.
+void __fastcall RestartPlayer56(uintptr_t gm,void*,uintptr_t pc){
+    if(game::VoidRestart56(gm,pc))return;
+    reinterpret_cast<void(__thiscall*)(uintptr_t,uintptr_t)>(engine::Va(0x00708A90))(gm,pc);
+}
 }  // namespace
 
 uintptr_t SpawnSpot() {
@@ -133,6 +160,8 @@ bool Install() {
     }
     bool ok = engine::PatchPointer(kPreInitializeEntry, kPreInitialize, reinterpret_cast<void*>(&PreInitializeComponents));
     bool spawn = engine::PatchPointer(kChoosePlayerStartEntry, kChoosePlayerStart, reinterpret_cast<void*>(&ChoosePlayerStart));
+    const bool restart=engine::PatchPointer(0x02704EDC,0x00708A90,reinterpret_cast<void*>(&RestartPlayer56));
+    LOG("void56: native FortGameMode.RestartPlayer guard %s",restart?"installed":"NOT installed (layout mismatch)");
     LOG("zone: FortGameMode PreInitializeComponents %s, ChoosePlayerStart %s", ok ? "replaced" : "NOT replaced",
         spawn ? "replaced" : "NOT replaced");
     return ok;
@@ -147,13 +176,15 @@ using engine::At;
 namespace {
 enum Event { kNone, kMatchState, kRestartPlayer, kHudEnterState, kPickup, kExecuteItem, kConsoleCommand, kWorldTick,
              kHudZoneCompleted, kCraftRequest, kDisassembleRequest, kSwapRequest, kEquipRequest, kBuildingDamaged,
-             kLeaveZone, kStormshieldUsed };
+             kLeaveZone, kLeaveOutpost, kLeaveOutpostConfirmed, kStormshieldUsed, kPlayerDeath, kAmplifierCanInteract, kAttemptInteract, kOutpostWaveStart, kDeathEffects, kDyingState, kLegacyHudDraw, kGround57 };
 const struct {
     const char* path;
     Event event;
 } kEvents[] = {
     { "/Script/Engine.GameMode.K2_OnSetMatchState", kMatchState },
     { "/Script/Engine.GameMode.K2_OnRestartPlayer", kRestartPlayer },
+    { "/Script/Engine.Character.OnLanded", kGround57 },
+    { "/Script/Engine.Character.K2_OnMovementModeChanged", kGround57 },
     { "/Game/UI/Master_Layouts/NewHUD.NewHUD_C.OnEnterState", kHudEnterState },
     { "/Game/Effects/Fort_Effects/Gameplay/Pickups/B_Pickups.B_Pickups_C.OnAboutToEnterBackpack", kPickup },
     { "/Script/FortniteGame.FortPlayerController.ServerExecuteInventoryItem", kExecuteItem },
@@ -161,6 +192,7 @@ const struct {
     { "/Script/FortniteGame.FortCheatManager.CheatScript", kConsoleCommand },
     // Actor ticks are world-tick time: the end of the zone changes the HUD and travels only from here.
     { "/Script/Engine.Actor.ReceiveTick", kWorldTick },
+    { "/Script/Engine.HUD.ReceiveDrawHUD", kLegacyHudDraw },
     { "/Game/UI/Master_Layouts/NewHUD.NewHUD_C.HandleZoneCompleted", kHudZoneCompleted },
     // The inventory screen's requests, logged to see which of them work.
     { "/Script/FortniteGame.FortPlayerController.ServerCraftSchematic", kCraftRequest },
@@ -169,8 +201,19 @@ const struct {
     { "/Script/FortniteGame.FortPawn.ServerInternalEquipWeapon", kEquipRequest },
     // A building (tree, car, wall) took damage: its health bar learns of it only through the health set's OnRep.
     { "/Script/FortniteGame.BuildingActor.OnDamageServer", kBuildingDamaged },
+    { "/Script/FortniteGame.FortPawn.OnDeathServer", kPlayerDeath },
+    { "/Script/FortniteGame.FortPawn.OnDeathPlayEffects", kDeathEffects },
+    { "/Script/FortniteGame.FortPawn.HandleIsDying", kDyingState },
     // The menu's Leave Zone (LeaveButton): the backpack is saved before the zone goes.
     { "/Script/FortniteGame.FortPlayerController.ServerReturnToMainMenu", kLeaveZone },
+    { "/Script/FortniteGame.FortPlayerControllerOutpost.ServerLeaveOutpostAsParty", kLeaveOutpost },
+    { "/Game/UI/Main/LeaveButton.LeaveButton_C.OnConfirmed_A9AA3A5B453A4DE8A2BCA6AA5D014B79", kLeaveOutpostConfirmed },
+    { "/Script/FortniteGame.FortPlayerController.ServerAttemptInteract", kAttemptInteract },
+    { "/Game/Missions/GenericObjectives/GenericObjective_Defense/GenericObjective_Defense.GenericObjective_Defense_C.HandleMissionEvent_StartObjective", kOutpostWaveStart },
+    { "/Game/Missions/GenericObjectives/GenericObjective_TextDisplay/GenericObjective_TextDisplay.GenericObjective_TextDisplay_C.HandleMissionEvent_StartObjective", kOutpostWaveStart },
+    { "/Script/FortniteGame.BuildingActor.BlueprintCanInteract", kAmplifierCanInteract },
+    { "/Game/TheOutpost/Blueprints/BP_StormShield_Amplifier.BP_StormShield_Amplifier_C.BlueprintCanInteract", kAmplifierCanInteract },
+    { "/Game/TheOutpost/Blueprints/BP_StormShield_Core.BP_StormShield_Core_C.BlueprintCanInteract", kAmplifierCanInteract },
     // A player used an outpost's storm shield core or amplifier (objectives::OnStormshieldUsed).
     { "/Game/TheOutpost/Blueprints/BP_StormShield_Core.BP_StormShield_Core_C.BlueprintOnInteract", kStormshieldUsed },
     { "/Game/TheOutpost/Blueprints/BP_StormShield_Amplifier.BP_StormShield_Amplifier_C.BlueprintOnInteract", kStormshieldUsed },
@@ -181,7 +224,7 @@ const struct {
     bool* on;
 } kSwitches[] = {
     { "zone", &g_on.zone }, { "player", &g_on.player }, { "atlas", &g_on.atlas }, { "objectives", &g_on.objectives },
-    { "director", &g_on.director }, { "autostart", &g_on.autostart }, { "ui", &g_on.ui },
+    { "director", &g_on.director }, { "autostart", &g_on.autostart }, { "ui", &g_on.ui }, { "cheats", &g_on.cheats },
     { "endzone", &g_on.endzone }, { "results", &g_on.results }, { "inventory", &g_on.inventory },
     { "host", &g_on.host }, { "roamers", &g_on.roamers },
 };
@@ -199,7 +242,6 @@ constexpr ULONGLONG kTickMs = 200, kPawnWaitMs = 3000, kRunningWaitMs = 3000, kD
 constexpr ULONGLONG kStasisWaitMs = 1500, kNavigationWaitMs = 120000, kNavigationIdleMs = 10000;
 constexpr ULONGLONG kHeroWaitMs = 6000;  // the setup waits this long for the backend's answer about the lobby hero
 constexpr int PawnCharacterMovement = 0x288, MovementMode = 0x120;  // EMovementMode: 1 Walking
-constexpr float kFallenZ = -5000.0f;  // KillZ is -8192 in this zone
 constexpr uint32_t kGEngine = 0x03267DD8;
 constexpr int EngineConsoleClass = 0x90, EngineGameViewport = 0x42C, ViewportConsole = 0x24;
 constexpr int PlayerControllerCheatManager = 0x2F0;
@@ -207,6 +249,7 @@ constexpr int PlayerControllerCheatManager = 0x2F0;
 // What happened in the current world. Reset when GWorld changes.
 struct Zone {
     uintptr_t world = 0;
+    int32_t worldIndex=-1,worldSerial=0;
     bool inProgress = false, restarted = false;
     uintptr_t setupPawn = 0, releasedPawn = 0;
     ULONGLONG pawnSince = 0, setupAt = 0, runningSince = 0, directorAt = 0, inProgressAt = 0;
@@ -215,8 +258,55 @@ struct Zone {
     // The navmesh: requested once the world manager runs; ready when its pending work, once seen, drains.
     bool navigationRequested = false, navigationBusy = false, navigationReady = false;
     ULONGLONG navigationAt = 0, navigationLogAt = 0;
+    ULONGLONG clockAt = 0;
+    int lastClockDay = -1;
+    float initialWorldDays = 0.0f, initialDifficulty = -1.0f, lastLightingHour = -1.0f;
+
 };
 Zone g_zone;
+// Resupply is a free-roam collection round. The host owns the ten-minute clock and
+// publishes its mode marker and remaining time through the replicated game-state fields.
+constexpr int kReplenishmentMarker = 1500;
+constexpr ULONGLONG kReplenishmentDurationMs = 10ULL * 60ULL * 1000ULL;
+constexpr int kReplenishmentVoteField = 0x2B4, kReplenishmentLeaveField = 0x3D4;
+bool g_replenishmentRequested=false, g_replenishmentActive=false;
+
+uintptr_t g_replenishmentWorld=0;
+ULONGLONG g_replenishmentStartedAt=0;
+
+void ReplenishmentActivateClient(uintptr_t gameState) {
+    if(g_replenishmentActive||!net::IsClient()||!engine::IsLive(gameState))return;
+    if(At<int32_t>(gameState,kReplenishmentVoteField)!=kReplenishmentMarker)return;
+    g_replenishmentActive=true;
+    g_replenishmentWorld=engine::World();
+    LOG("resupply: joined host round; ten-minute timer received");
+}
+
+void ReplenishmentStartHost(ULONGLONG now,uintptr_t gameState) {
+    g_replenishmentActive=true;
+    g_replenishmentWorld=engine::World();
+    g_replenishmentStartedAt=now;
+    if(engine::IsLive(gameState)){
+        At<int32_t>(gameState,kReplenishmentVoteField)=kReplenishmentMarker;
+        At<int32_t>(gameState,kReplenishmentLeaveField)=600;
+    }
+    LOG("resupply: started; free resource gathering, time limit 10:00");
+}
+
+void ReplenishmentTick(ULONGLONG now,uintptr_t gameState) {
+    if(!g_replenishmentActive||g_replenishmentWorld!=engine::World()||endzone::Transitioning()||net::IsClient())return;
+    const ULONGLONG elapsed=now>=g_replenishmentStartedAt?now-g_replenishmentStartedAt:0;
+    const int secondsLeft=static_cast<int>(elapsed>=kReplenishmentDurationMs?0:(kReplenishmentDurationMs-elapsed+999)/1000);
+    if(engine::IsLive(gameState)){
+        At<int32_t>(gameState,kReplenishmentVoteField)=kReplenishmentMarker;
+        At<int32_t>(gameState,kReplenishmentLeaveField)=secondsLeft;
+    }
+    // Resupply is completed by surviving the full storm timer; there is no collection quota.
+    if(elapsed>=kReplenishmentDurationMs)endzone::FinishReplenishment(true);
+}
+// Separate lightweight AI work from the 200ms mission maintenance tick.
+ULONGLONG g_nextDirectorWork=0;
+constexpr ULONGLONG kDirectorWorkMs=16;
 std::vector<std::function<void()>> g_queue;  // filled by commands under the lock, run by Tick without it
 
 void LoadMission(const std::wstring& path) {
@@ -254,14 +344,23 @@ void RefreshBuildingHealth() {
 }
 
 bool IsZone(uintptr_t gameMode) {
-    return gameMode && engine::Name(At<uint32_t>(gameMode, 0xC)) == "FortGameMode";
+    return gameMode && (engine::Name(At<uint32_t>(gameMode, 0xC)) == "FortGameMode" || game::Outpost());
 }
 
 // Starts over when GWorld changes; called before events are recorded too, so none is lost to a late reset.
 void SyncWorld() {
     uintptr_t world = engine::World();
-    if (world == g_zone.world) return;
-    g_zone = Zone{};
+    const int32_t index=world?mem::ReadOr<int32_t>(world+ue::obj::Index,-1):-1;
+    const int32_t serial=index>=0&&index<ue::g.maxObjects?mem::ReadOr<int32_t>(ue::g.objects+static_cast<uintptr_t>(index)*ue::g.objectItemSize+8):0;
+    if (world == g_zone.world && index==g_zone.worldIndex && serial==g_zone.worldSerial) return;
+    if(g_replenishmentWorld && g_replenishmentWorld!=world){
+        g_replenishmentActive=false;g_replenishmentWorld=0;g_replenishmentRequested=false;
+        g_replenishmentStartedAt=0;
+    }
+    if(g_zone.world){std::lock_guard<std::recursive_mutex> guard(engine::Lock());g_queue.clear();g_damagedBuildings.clear();}
+    LOG("return41: world state reset %08X -> %08X",static_cast<unsigned>(g_zone.world),static_cast<unsigned>(world));
+    g_zone = Zone{};g_zone.worldIndex=index;g_zone.worldSerial=serial;
+    g_nextDirectorWork=0;
     g_zone.world = world;
     director::Reset();
     net::Reset();
@@ -269,6 +368,7 @@ void SyncWorld() {
     player::Reset();
     objectives::Reset();
     endzone::Reset();
+    LOG("return41: world state reset complete");
 }
 
 // The game's console (` key) and a cheat manager, so `cheatscript <command>` reaches the DLL; the shipping client
@@ -341,16 +441,94 @@ void Mark(const char* step) {
     g_timer->last = now;
 }
 
+// Advance only at a native lighting midnight crossing, not on a fixed wall-clock schedule.
+// Guard debug notifications emitted synchronously by the native world-day setter.
+void AdvanceDayClock(uintptr_t pc, uintptr_t state, ULONGLONG now) {
+    if (net::IsClient() || Tutorial() || !g_zone.missionLoaded || !engine::IsA(state,"FortGameState") || !engine::IsLive(pc)) return;
+    auto manager=At<uint32_t>(state,GameStateWorldManager);
+    if (!engine::IsLive(manager)) return;
+    auto record=At<uint32_t>(manager,0x41C);
+    if (!engine::IsA(record,"FortWorldRecord")) return;
+    auto cheat=At<uint32_t>(pc,PlayerControllerCheatManager);
+    if (!engine::IsA(cheat,"FortCheatManager")) return;
+    const float recorded=At<float>(record,0x3C);
+    if (!std::isfinite(recorded) || recorded<0 || recorded>10000) return;
+    float hour=-1.f;int phase=-1;
+    if(!director::ClockRead(hour,phase))return;
+    if (!g_zone.clockAt) {
+        g_zone.clockAt=now; g_zone.initialWorldDays=recorded; g_zone.lastClockDay=static_cast<int>(recorded);g_zone.lastLightingHour=hour;
+        LOG("clock52: day counter synchronized to native lighting hour %.2f, world day %.2f",hour,recorded);
+        // GetGameDifficulty is native and must return one float. Don't invent a base if the function is unavailable.
+        auto get=engine::FindFunctionOn(At<uint32_t>(state,0xC),"GetGameDifficulty");
+        auto ret=get?engine::FindPropertyOn(get,"ReturnValue"):0;
+        if (engine::IsA(ret,"FloatProperty") && At<int32_t>(ret,0x3C)==0) {
+            float value=-1; engine::ProcessEvent(state,get,&value);
+            if(std::isfinite(value)&&value>0 && value<10000) g_zone.initialDifficulty=value;
+        }
+        return;
+    }
+    if (now<g_zone.clockAt) return;
+    const bool wrapped=g_zone.lastLightingHour>=22.f&&hour<=2.f&&hour<g_zone.lastLightingHour;
+    g_zone.lastLightingHour=hour;
+    const int day=(std::max)(static_cast<int>(recorded),g_zone.lastClockDay+(wrapped?1:0));
+    if (day<=g_zone.lastClockDay) return;
+    // These are the original x86 exec thunks' verified float thiscall targets.
+    if (recorded<static_cast<float>(day)) {
+        struct Guard {Guard(){g_clockNotice52=true;}~Guard(){g_clockNotice52=false;}} guard;
+        reinterpret_cast<void(__thiscall*)(uintptr_t,float)>(engine::Va(0x00877C70))(cheat,static_cast<float>(day));
+    }
+    otsafety::FixedNotice<4>(pc);
+    // Provisional difficulty increase, no compounding or override on an unknown base.
+    if (!game::Outpost() && g_zone.initialDifficulty>0) {
+        float difficulty=g_zone.initialDifficulty+0.1f*(day-static_cast<int>(g_zone.initialWorldDays));
+        reinterpret_cast<void(__thiscall*)(uintptr_t,float)>(engine::Va(0x008769D0))(cheat,difficulty);
+    }
+    g_zone.lastClockDay=day;
+    LOG("game: day %d recorded; base difficulty %.2f",day,g_zone.initialDifficulty);
+}
+
+// Called only on the game thread, under Tick's reentry guard. 16ms is a wall-clock
+// rate limit, not a guarantee of one invocation per rendered frame.
+void DirectorWork(ULONGLONG now, uint8_t gameplayState) {
+    if(g_replenishmentRequested||g_replenishmentActive||endzone::Transitioning()||endzone::DeathPresentation()||gameplayState==2||gameplayState==4)return;
+    if(g_zone.missionLoaded && now<g_nextDirectorWork)return;
+    g_nextDirectorWork=now+kDirectorWorkMs;
+    const bool alarmAllowed=g_zone.missionLoaded && gameplayState!=2 && gameplayState!=4;
+    feedback53::Music(engine::World(),engine::PawnOf(engine::LocalPlayerController()),alarmAllowed&&!Tutorial()&&!Outpost(),now);
+    director::UpdateNightState(alarmAllowed && !Tutorial() && !Outpost());
+    director::UpdateGoals();
+    Mark("AI goal updates");
+    director::UpdateRoamers(alarmAllowed && !Tutorial() && !Outpost(),alarmAllowed);
+    Mark("AI roaming and alarms");
+}
+
 void Advance(ULONGLONG now) {
     SyncWorld();
+    // Prioritize a persisted fallen-hero notice before ordinary frontend work.
+    if(!lobby::LaunchPending()&&(engine::IsA(engine::GameMode(),"FortGameModeFrontEnd")||engine::IsA(engine::GameState(),"FortGameStateFrontEnd")))
+        player::FrontendDeathNotice56(engine::LocalPlayerController(),now);
+    if((endzone::Transitioning()||endzone::DeathPresentation())&&IsZone(engine::GameMode()))return;
+    debugstore::Tick();
+    legacytts::Tick(engine::World(),engine::IsA(engine::GameMode(),"FortGameModeFrontEnd")&&!lobby::LaunchPending());
     director::Check();
+    if(IsZone(engine::GameMode())&&!g_replenishmentActive&&!g_replenishmentRequested)director::KeepHusks34();
     uintptr_t pc = engine::LocalPlayerController();
     EnsureConsole(pc);
+    const auto worldBeforeLobby=engine::World();
     lobby::Advance(now);
     net::AdvanceClient(now);
+    if(engine::World()!=worldBeforeLobby)return;
+    if(endzone::Transitioning()&&IsZone(engine::GameMode()))return;
     Mark("the lobby");
-    if (!IsZone(engine::GameMode())) return;
+    if (engine::IsA(engine::GameMode(),"FortGameModeFrontEnd")||engine::IsA(engine::GameState(),"FortGameStateFrontEnd")) {
+        if(!lobby::LaunchPending())player::FrontendVariants(pc,now);Mark("frontend previews");return;
+    }
+    if (!IsZone(engine::GameMode())) {if(!lobby::LaunchPending())player::FrontendVariants(pc,now);Mark("frontend previews");return;}
+    // Prewarm the independent HUD clock while the mission is loading, before the first visible frame.
+    float hudHour;int hudPhase;director::ClockRead(hudHour,hudPhase);
     uintptr_t pawn = engine::PawnOf(pc);
+    if(g_zone.setupPawn==pawn&&pawn){player::TickHarvest();player::MaintainRecruitVariant(pc,pawn,now);}
+    Mark("player appearance maintenance");
 
     // 0. Hosting: from the zone's first tick its net driver records the placed actors the zone takes away as it sets
     // up (bushes and trees cleared around the spawn and the mission's pieces), for joining players; it listens once the
@@ -367,6 +545,7 @@ void Advance(ULONGLONG now) {
         loadout::Fetch(pc);
         loadout::Resolve(pc);
     }
+    if(g_zone.releasedPawn && (pawn!=g_zone.releasedPawn || mem::ReadOr<uint32_t>(pc+0x244)!=g_zone.releasedPawn) && endzone::BlockRestart56(pc))return;
     if (g_on.player && pawn && pawn != g_zone.setupPawn && engine::IsLive(pc) && engine::IsLive(pawn)) {
         if (!g_zone.pawnSince) g_zone.pawnSince = now;
         bool heroKnown = loadout::Settled(pc) || now - g_zone.pawnSince > kHeroWaitMs;
@@ -375,23 +554,25 @@ void Advance(ULONGLONG now) {
             g_zone.setupAt = now;
             g_zone.pawnSince = 0;
             player::Setup(pc, pawn);
-            if (!Tutorial() && !Outpost()) director::PreloadRoamers();  // the loading screen is still up
+            inventory::PrepareStarterRecipe();
+            if (!Tutorial() && !Outpost() && !g_replenishmentRequested && !g_replenishmentActive) director::PreloadRoamers();  // the loading screen is still up
         }
     }
     Mark("the player's setup");
     uintptr_t gameState = engine::GameState();
     uint8_t gameplayState = gameState ? At<uint8_t>(gameState, GameStateGameplayState) : 0;
     if (g_on.player && pawn && pawn == g_zone.setupPawn && engine::IsLive(pawn)) {
-        // A pawn below the map (spawned over nothing) goes back to the spawn spot before anything else.
-        float at[3], spot[3];
-        uintptr_t spotActor = zone::SpawnSpot();
-        if (engine::Location(pawn, at) && at[2] < kFallenZ && spotActor && engine::Location(spotActor, spot)) {
-            spot[2] += 300.0f;
-            engine::Teleport(pawn, spot);
-            // A teleport keeps the fall's velocity; without this the landing can still kill.
-            uintptr_t movement = At<uint32_t>(pawn, PawnCharacterMovement);
-            if (movement) engine::ProcessEvent(movement, engine::FindFunction("/Script/Engine.MovementComponent.StopMovementImmediately"), nullptr);
-            LOG("game: the pawn fell to Z %.0f; teleported it to the spawn spot", at[2]);
+        // Never rescue a released mission hero from KillZ. The native death/restart
+        // path owns that decision. Keep the old loading-only spawn safeguard.
+        if(!g_zone.releasedPawn){
+            float at[3]{},spot[3]{};const auto start=zone::SpawnSpot();
+            if(engine::Location(pawn,at)&&ot55::BelowWorld(at[2])&&engine::IsLive(start)&&engine::Location(start,spot)&&
+               std::isfinite(spot[0])&&std::isfinite(spot[1])&&std::isfinite(spot[2])&&!ot55::BelowWorld(spot[2])){
+                spot[2]+=300.f;engine::Teleport(pawn,spot);
+                auto move=mem::ReadOr<uint32_t>(pawn+PawnCharacterMovement);
+                if(engine::IsLive(move))engine::ProcessEvent(move,engine::FindFunction("/Script/Engine.MovementComponent.StopMovementImmediately"),nullptr);
+                LOG("void57: loading-only spawn rescue");
+            }
         }
         // The stasis players spawn in is released by the absent FortGameModeZone once the match starts; here once per
         // pawn, after InProgress and once it stands (or 1.5 s later). Not at the end of the zone or while leaving it.
@@ -402,13 +583,16 @@ void Advance(ULONGLONG now) {
             g_zone.releasedPawn = pawn;
             player::ReleaseStasis(pawn);
         }
+        // Arm once from the existing 200ms maintenance loop, without a position poll.
+        // Landing/movement-mode events update the loot anchor; RestartPlayer catches native deaths.
+        if(g_zone.missionLoaded&&g_zone.releasedPawn==pawn)endzone::ArmVoid56(pc,pawn,nullptr);
         player::FixEffectMeshes(pawn);
         if (gameplayState != 2 && gameplayState != 4) loadout::AutoSave(pc, now);
     }
     Mark("the player");
 
     // 2. The AI director, once the match runs; it gets WorldReady on the world manager's next Running tick.
-    if (g_on.director && g_zone.inProgress && !g_zone.directorRequested) {
+    if (g_on.director && !g_replenishmentRequested && !g_replenishmentActive && g_zone.inProgress && !g_zone.directorRequested) {
         g_zone.directorRequested = true;
         g_zone.directorAt = now;
         director::Spawn();
@@ -417,34 +601,37 @@ void Advance(ULONGLONG now) {
         g_zone.directorReadyLogged = true;
         LOG("game: the AI director got WorldReady; its encounter timer runs");
     }
-    director::UpdateGoals();
-    director::UpdateRoamers(g_zone.missionLoaded && gameplayState != 2 && gameplayState != 4 && !Tutorial() && !Outpost());
-    Mark("the AI director");
+    if (!g_replenishmentActive && !g_replenishmentRequested && gameplayState != 2 && gameplayState != 4) AdvanceDayClock(pc,gameState,now);
+    Mark("AI setup and day clock");
+    DirectorWork(now,gameplayState);
 
     // 3. The mission, once the tiles are in (world manager Running), the navmesh is built, the player is set up and
     // the director is ready (or clearly won't be). A rift query made before the navmesh exists aborts the encounter.
     uintptr_t worldManager = gameState ? At<uint32_t>(gameState, GameStateWorldManager) : 0;
     bool running = worldManager && At<uint8_t>(worldManager, WorldManagerState) == 5;
     if (running && !g_zone.runningSince) g_zone.runningSince = now;
-    if (g_on.director && g_zone.runningSince && now - g_zone.runningSince > kRunningWaitMs) AdvanceNavigation(now);
-    bool directorSettled = !g_on.director || director::Ready() || (g_zone.directorAt && now - g_zone.directorAt > kDirectorWaitMs);
-    bool navigationSettled = !g_on.director || g_zone.navigationReady;
+    if (g_on.director && !g_replenishmentRequested && !g_replenishmentActive && g_zone.runningSince && now - g_zone.runningSince > kRunningWaitMs) AdvanceNavigation(now);
+    bool directorSettled = g_replenishmentRequested || g_replenishmentActive || !g_on.director || director::Ready() || (g_zone.directorAt && now - g_zone.directorAt > kDirectorWaitMs);
+    bool navigationSettled = g_replenishmentRequested || g_replenishmentActive || !g_on.director || g_zone.navigationReady;
     if (g_on.autostart && !g_zone.missionLoaded && g_zone.inProgress && g_zone.runningSince &&
         now - g_zone.runningSince > kRunningWaitMs && (g_zone.setupPawn || !g_on.player) && directorSettled &&
         navigationSettled) {
         g_zone.missionLoaded = true;
-        if (g_on.director && !director::Ready()) LOG("game: starting the mission without a ready AI director");
-        std::wstring chosen = lobby::MissionInfo();  // the Play tab's mission, else Close the Gate
-        LoadMission(chosen.empty() ? std::wstring(kDefaultMission) : chosen);
-        if (Outpost()) {
-            objectives::LinkOutpost();
-            loadout::RestoreOutpostBuilds(engine::LocalPlayerController());
-        }
-        lobby::ForgetMission();
-        // The husks outside the objective too, now that their spawn queries have a navmesh.
-        if (g_on.director && director::Ready() && !Tutorial() && !Outpost()) {
-            director::StartAmbient();
-            director::WarmNavigation();
+        if (g_replenishmentRequested && !net::IsClient()) {
+            g_replenishmentRequested = false;
+            ReplenishmentStartHost(now,gameState);
+            lobby::ForgetMission();
+        } else {
+            if (g_on.director && !director::Ready()) LOG("game: starting the mission without a ready AI director");
+            std::wstring chosen = lobby::MissionInfo();  // the Play tab's mission, else Close the Gate
+            LoadMission(chosen.empty() ? std::wstring(kDefaultMission) : chosen);
+            if (Outpost()) { objectives::LinkOutpost(); loadout::RestoreOutpostBuilds(engine::LocalPlayerController()); }
+            lobby::ForgetMission();
+            // The husks outside the objective too, now that their spawn queries have a navmesh.
+            if (g_on.director && !g_replenishmentActive && director::Ready() && !Tutorial() && !Outpost()) {
+                director::StartAmbient();
+                director::WarmNavigation();
+            }
         }
     }
     Mark("the navmesh and the mission's start");
@@ -453,6 +640,8 @@ void Advance(ULONGLONG now) {
         if (net::Host(0)) net::Open();
     }
     net::Advance(now);
+    ReplenishmentActivateClient(gameState);
+    ReplenishmentTick(now,gameState);
     Mark("co-op");
     static ULONGLONG nextOutpostCheck = 0;
     if (g_zone.missionLoaded && Outpost() && now >= nextOutpostCheck) {
@@ -460,6 +649,7 @@ void Advance(ULONGLONG now) {
         loadout::RestoreOutpostBuilds(engine::LocalPlayerController());
         objectives::OutpostTick();
     }
+    gameplay::TickShieldRegen(now);
     Mark("the outpost");
 
     // 4. The HUD, if it still hasn't come up.
@@ -470,6 +660,12 @@ void Advance(ULONGLONG now) {
     }
 }
 }  // namespace
+
+void RequestResupply() {
+    if(g_replenishmentRequested||g_replenishmentActive)return;
+    g_replenishmentRequested=true;
+    LOG("resupply: selected from the Stonewood map; waiting for zone startup");
+}
 
 void Install() {
     zone::Install();
@@ -485,22 +681,140 @@ void Install() {
     net::Install();
 }
 
+bool IsWorldTickEvent(int event){return event==kWorldTick;}
 int EventFor(const std::string& functionPath) {
     for (auto& e : kEvents)
         if (functionPath == e.path) return e.event;
     return kNone;
 }
 
+// Do not enable another socket, spend an item from a guest, or treat a UI query as a placement request.
+bool LocalAmplifierRequest(uintptr_t object,uintptr_t pc) {
+    if(!game::Outpost() || net::IsClient() || !engine::IsLive(pc) || pc!=engine::LocalPlayerController() ||
+       !engine::IsLive(object) || !engine::IsA(object,"BP_StormShield_Amplifier_C") || object!=objectives::NextAmplifier(pc)) return false;
+    auto item=loadout::AmplifierDefinition();
+    return item && player::CountItems(pc,item)>0;
+}
+bool DeferLeaveEvent(int event,uintptr_t object){
+    return (event==kLeaveZone||event==kLeaveOutpost)&&!net::IsClient()&&object==engine::LocalPlayerController()&&IsZone(engine::GameMode());
+}
+void BeforeEvent(int event,uintptr_t object,uintptr_t function,void* params) {
+    if(event==kRestartPlayer&&params&&object==engine::GameMode()){
+        auto f=otsafety::FieldOf(function,"NewPlayer","ObjectProperty",4);
+        if(f){auto pc=mem::ReadOr<uint32_t>(reinterpret_cast<uintptr_t>(params)+f.off);if(pc&&pc==engine::LocalPlayerController())endzone::BlockRestart56(pc);}
+    }
+    if(event==kOutpostWaveStart) objectives::OnWaveStartEvent(object,function,params);
+    if(event==kPlayerDeath)endzone::AfterPlayerDeath(object,function,params);
+
+}
+// Reconstructed early-style mission clock: uses the native OT6.5 lighting time and HUD canvas.
+// This is not a recovered copy of the pre-OT6.5 widget. No game state is advanced by drawing it.
+static bool g_legacyClock32=true;
+// OT6.5 native AHUD::DrawText: const FString&, FLinearColor by value, x, y, font, scale, bool.
+// Generated exec at 1AF2840 calls 16DEA30, which checks Canvas at +280 and returns with ret 28h.
+static void DrawLegacyClock32(uintptr_t hud,uintptr_t eventFn,void* params){
+    if(!g_on.ui||!params||endzone::Transitioning()||endzone::DeathPresentation())return;
+    if(!g_legacyClock32)return;
+    const auto world=engine::World(),state=engine::GameState();
+    if(!world||!engine::IsLive(state)||!(IsZone(engine::GameMode())||engine::IsA(state,"FortGameStateZone")||engine::IsA(state,"FortGameStateOutpost")))return;
+    const auto pc=engine::LocalPlayerController();if(!engine::IsLive(pc)||!engine::IsLive(engine::PawnOf(pc)))return;
+    const auto gameplay=mem::ReadOr<uint8_t>(state+GameStateGameplayState);if(gameplay==2||gameplay==4)return;
+    if(!engine::IsLive(hud)||!engine::IsA(hud,"HUD")||!engine::IsA(mem::ReadOr<uint32_t>(hud+0x280),"Canvas")){static bool reported=false;if(!reported){reported=true;LOG("clock33: HUD draw callback has no live native Canvas");}return;}
+    static const bool verified=[](){const unsigned char a[]={0x81,0xec,0x68,0x01,0,0};const unsigned char b[]={0xc2,0x28,0};const unsigned char c[]={0xe8,0x0c,0xc0,0xbe,0xff};unsigned char r[6]{};return mem::Copy(r,engine::Va(0x16dea30),sizeof(a))&&!memcmp(r,a,sizeof(a))&&mem::Copy(r,engine::Va(0x16debcb),sizeof(b))&&!memcmp(r,b,sizeof(b))&&mem::Copy(r,engine::Va(0x1af2a1f),sizeof(c))&&!memcmp(r,c,sizeof(c));}();
+    static bool failed=false;if(!verified||mem::ReadOr<int32_t>(eventFn+0x28)!=8){if(!failed){failed=true;LOG("clock33: original HUD draw layout rejected");}return;}
+    float hour=-1;int phase=-1;const bool clockKnown=director::ClockRead(hour,phase);
+    // Generated ReceiveDrawHUD parameter constructor: SizeX +0, SizeY +4.
+    int w=0,h=0;std::memcpy(&w,params,4);std::memcpy(&h,static_cast<unsigned char*>(params)+4,4);
+    if(w<320||h<200||w>16384||h>16384)return;
+    // Native HUD cadence is a more useful hitch measure than custom Tick timings alone.
+    static uintptr_t perfWorld=0;static ULONGLONG prev=0,report=0;static unsigned frames=0,hitches=0;static ULONGLONG sum=0,worst=0;
+    const auto now=GetTickCount64();if(perfWorld!=world){perfWorld=world;prev=now;report=now+10000;frames=hitches=0;sum=worst=0;}
+    if(now>prev){auto dt=now-prev;++frames;sum+=dt;worst=(std::max)(worst,dt);if(dt>=50)++hitches;prev=now;}
+    if(now>=report&&frames){LOG("perf33: HUD intervals=%u average=%.1f ms worst=%llu ms >=50ms=%u",frames,double(sum)/frames,(unsigned long long)worst,hitches);frames=hitches=0;sum=worst=0;report=now+10000;}
+    struct String32{uint32_t data;int32_t num,max;};struct LinearColor{float r,g,b,a;};
+    static wchar_t text[64]{};static int lastMinute=-2,lastPhase=-2;static String32 str{};
+    const int minutes=clockKnown?static_cast<int>(hour*60.f)%1440:-1;
+    if(!clockKnown)phase=-1;
+    if(lastMinute!=minutes||lastPhase!=phase){const wchar_t* label=phase==3?L"Night":phase==2?L"Evening":phase==0?L"Morning":L"Day";
+        int n=clockKnown?std::swprintf(text,64,L"%ls  %02d:%02d",label,minutes/60,minutes%60):std::swprintf(text,64,L"Time  --:--");if(n<=0||n>=64)return;
+        str={static_cast<uint32_t>(reinterpret_cast<uintptr_t>(text)),n+1,n+1};lastMinute=minutes;lastPhase=phase;}
+    using Draw=void(__thiscall*)(uintptr_t,const String32*,LinearColor,float,float,uintptr_t,float,bool);
+    auto draw=reinterpret_cast<Draw>(engine::Va(0x16dea30));
+    const float scale=(std::max)(1.f,h/900.f)*1.25f,x=w*.44f,y=h*.065f;
+    draw(hud,&str,{0.f,0.f,0.f,.85f},x+1.5f,y+1.5f,0,scale,false);
+    draw(hud,&str,phase==3?LinearColor{.75f,.85f,1.f,1.f}:LinearColor{1.f,.94f,.75f,1.f},x,y,0,scale,false);
+    const int replenishmentMarker=At<int32_t>(state,kReplenishmentVoteField);
+    if(replenishmentMarker==kReplenishmentMarker){
+        static wchar_t replenishmentText[80]{};static int lastRemaining=-1;static String32 replenishmentString{};
+        const int remaining=(std::max)(0,At<int32_t>(state,kReplenishmentLeaveField));
+        if(remaining!=lastRemaining){
+            const int n=std::swprintf(replenishmentText,80,L"RESUPPLY  %02d:%02d",remaining/60,remaining%60);
+            if(n>0&&n<80){replenishmentString={static_cast<uint32_t>(reinterpret_cast<uintptr_t>(replenishmentText)),n+1,n+1};lastRemaining=remaining;}
+        }
+        if(replenishmentString.data){
+            const float rx=w*.31f,ry=h*.115f;
+            draw(hud,&replenishmentString,{0.f,0.f,0.f,.85f},rx+1.5f,ry+1.5f,0,scale,false);
+            draw(hud,&replenishmentString,{1.f,.94f,.75f,1.f},rx,ry,0,scale,false);
+        }
+    }
+    static uintptr_t lastWorld=0;if(lastWorld!=world){lastWorld=world;LOG("clock34: first mission HUD draw submitted (%dx%d, native time=%d, missionLoaded=%d)",w,h,clockKnown,g_zone.missionLoaded);}
+    if(director::TakerNoticeVisible35()){
+        static String32 notice{static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ot35::MarkNotice)),static_cast<int32_t>(sizeof(ot35::MarkNotice)/sizeof(wchar_t)),static_cast<int32_t>(sizeof(ot35::MarkNotice)/sizeof(wchar_t))};
+        const float nx=w*.23f,ny=h*.125f;
+        draw(hud,&notice,{0.f,0.f,0.f,.85f},nx+1.5f,ny+1.5f,0,scale,false);
+        draw(hud,&notice,{1.f,.94f,.75f,1.f},nx,ny,0,scale,false);
+    }
+}
+void AfterEvent(int event,uintptr_t object,uintptr_t function,void* params) {
+    if(event==kGround57){
+        // Native movement-mode transition/landing only, no periodic position reads.
+        if(object&&object==g_zone.releasedPawn&&DeathReady(object)&&engine::IsLive(object)){
+            auto move=mem::ReadOr<uint32_t>(object+PawnCharacterMovement);
+            bool ground=engine::IsLive(move)&&mem::ReadOr<uint8_t>(move+MovementMode)==1;
+            auto prev=otsafety::FieldOf(function,"PrevMovementMode","ByteProperty",1);
+            if(!prev)prev=otsafety::FieldOf(function,"PreviousMovementMode","ByteProperty",1);
+            if(prev&&params&&mem::ReadOr<uint8_t>(reinterpret_cast<uintptr_t>(params)+prev.off)==1)ground=true;
+            float at[3]{};if(ground&&engine::Location(object,at))endzone::ArmVoid56(engine::LocalPlayerController(),object,at);
+        }
+        return;
+    }
+    if(event==kLegacyHudDraw){DrawLegacyClock32(object,function,params);return;}
+    if(event==kPlayerDeath){endzone::OnPlayerDeath(object);endzone::AfterPlayerDeath(object,function,params);return;}
+    if(event!=kAmplifierCanInteract || !params || !game::Outpost()) return;
+    if(!engine::IsA(object,"BP_StormShield_Amplifier_C") && !engine::IsA(object,"BP_StormShield_Core_C")) return;
+    auto pc=engine::LocalPlayerController();
+    const bool blocked=objectives::ShieldInteractionBlocked(object);
+    if(!blocked && !LocalAmplifierRequest(object,pc) && !objectives::ReadyAmplifier(object,pc)) return;
+    // Require the real local instigator and a reflected, standalone native bool return; otherwise leave Blueprint alone.
+    uintptr_t p=reinterpret_cast<uintptr_t>(params);
+    auto user=mem::ReadOr<uint32_t>(p);
+    if(!user || (user!=pc && user!=engine::PawnOf(pc))) return;
+    auto ret=reflected::Boolean(function,"ReturnValue",64);
+    if(ret && ret.offset>=4) reflected::Set(ret,p,!blocked);
+}
 void OnEvent(int event, uintptr_t object, void* params) {
+    if(event==kLegacyHudDraw||event==kGround57)return;
     if (event == kWorldTick) {  // dozens per frame: kept lock-free while there is nothing to do
+        // The return state machine and frontend-loading barrier must keep running across travel.
+        // Previously this hook returned on a world change / active transition without ever
+        // advancing endzone::OnWorldTick or observing the frontend barrier, leaving the client
+        // permanently behind the loading screen.
+        endzone::ObserveReturnLoading(true);
+        endzone::OnWorldTick();
+        if(g_zone.world!=engine::World())return;
+        if(endzone::Transitioning()&&!net::IsClient())return;
         net::OnWorldTick();
         if (net::IsClient()) return;
         if (!g_damagedBuildings.empty()) RefreshBuildingHealth();
-        endzone::OnWorldTick();
         return;
     }
     SyncWorld();
-    if (net::IsClient()) return;  // joined to a host: its server runs the zone
+    if (net::IsClient()) {
+        if(event==kPickup)ReplenishmentActivateClient(engine::GameState());
+        return;  // joined to a host: its server runs the zone
+    }
+    if(endzone::Transitioning()&&event!=kLeaveZone&&event!=kLeaveOutpost&&event!=kLeaveOutpostConfirmed&&event!=kHudZoneCompleted&&event!=kDeathEffects)return;
+    if(endzone::DeathPresentation()&&(event==kPickup||event==kExecuteItem||event==kRestartPlayer))return;
     switch (event) {
     case kHudZoneCompleted:
         endzone::OnHudZoneCompleted();
@@ -532,16 +846,62 @@ void OnEvent(int event, uintptr_t object, void* params) {
     case kExecuteItem:
         if (params) player::OnExecuteItem(object, params);
         break;
+    case kDyingState:
+        endzone::ObserveDying(object);
+        break;
+    case kDeathEffects:
+        endzone::ObserveDeathEffects(object);
+        break;
+    case kPlayerDeath:
+        endzone::OnPlayerDeath(object);
+        break;
     case kBuildingDamaged:
+        if(engine::IsLive(object)&&engine::IsA(object,"BuildingActor")){auto cls=At<uint32_t>(object,0xC);auto flag=reflected::Boolean(cls,"bAllowWeakSpots",mem::ReadOr<int32_t>(cls+0x28));reflected::Set(flag,object,false);}
         if (object && std::find(g_damagedBuildings.begin(), g_damagedBuildings.end(), object) == g_damagedBuildings.end())
             g_damagedBuildings.push_back(object);
         break;
     case kLeaveZone:
-        if (g_on.player && g_zone.setupPawn && object && object == engine::LocalPlayerController() && IsZone(engine::GameMode()))
-            loadout::Save(object);
+        if (object && object == engine::LocalPlayerController() && IsZone(engine::GameMode())) {
+            endzone::RequestLeave();
+        }
         break;
-    case kStormshieldUsed:  // after the blueprint's own interaction has run
-        if (object) g_queue.push_back([object] { objectives::OnStormshieldUsed(object); });
+    case kLeaveOutpost:
+        if (object && object==engine::LocalPlayerController() && !net::IsClient()) endzone::RequestLeave();
+        break;
+    case kLeaveOutpostConfirmed:
+        if (engine::IsA(engine::LocalPlayerController(),"FortPlayerControllerOutpost")) {
+            LOG("game: confirmed Outpost Leave dialog; queue return");
+            endzone::RequestLeave();
+        }
+        break;
+    case kAttemptInteract:
+        if(params && object==engine::LocalPlayerController()) {
+            auto target=mem::ReadOr<uint32_t>(reinterpret_cast<uintptr_t>(params));
+            if(!Outpost() && engine::IsLive(target)) LOG("game: regular mission interaction target %s",engine::Describe(target).c_str());
+            bool placing=LocalAmplifierRequest(target,object);
+            if(placing || objectives::ReadyAmplifier(target,object)) {
+                float a[3],b[3];auto pawn=engine::PawnOf(object);
+                if(engine::Location(pawn,a) && engine::Location(target,b)) {
+                    float x=a[0]-b[0],y=a[1]-b[1],z=a[2]-b[2];
+                    if(x*x+y*y+z*z<=450.0f*450.0f) g_queue.push_back([target,object,placing] {
+                        if(placing && LocalAmplifierRequest(target,object)) gameplay::TryInstallAmplifier(target,object);
+                        else if(!placing && objectives::ReadyAmplifier(target,object)) objectives::OnStormshieldUsed(target);
+                    });
+                }
+            }
+        }
+        break;
+    case kStormshieldUsed:  // defer until the blueprint's own interaction has run
+        if (engine::IsLive(object)) {
+            if(At<uint8_t>(object,0x951)) { objectives::NoteShieldActivation(object); g_queue.push_back([object] { objectives::OnStormshieldUsed(object); }); }
+            else if(params && engine::IsA(object,"BP_StormShield_Amplifier_C")) {
+                auto pc=engine::LocalPlayerController();
+                auto user=mem::ReadOr<uint32_t>(reinterpret_cast<uintptr_t>(params));
+                if(pc && user && (user==pc || user==engine::PawnOf(pc))) g_queue.push_back([object,pc] {
+                    if(engine::IsLive(object) && !At<uint8_t>(object,0x951)) gameplay::TryInstallAmplifier(object,pc);
+                });
+            }
+        }
         break;
     case kCraftRequest:
     case kDisassembleRequest:
@@ -560,16 +920,57 @@ bool Tutorial() {
 }
 
 bool Outpost() {
-    uintptr_t world = engine::World();
-    return world && engine::Name(world).rfind("Zone_Outpost_PvE_", 0) == 0;
+    return OutpostNumber()!=0;
+}
+
+int OutpostNumber() {
+    auto number=[](const std::string& text,const std::string& prefix) {
+        auto at=text.find(prefix); if(at==std::string::npos) return 0;
+        at+=prefix.size();return at<text.size() && text[at]>='1' && text[at]<='4' ? text[at]-'0':0;
+    };
+    int n=number(engine::Name(engine::World()),"Zone_Outpost_PvE_0");
+    if(n) return n;
+    if(engine::GameMode() && !engine::IsA(engine::GameMode(),"FortGameModeFrontEnd"))
+        return number(backend::ZoneInstanceId(),"BP_ZT_TheOutpost_PvE_0");
+    return 0;
+}
+
+bool VoidRestart56(uintptr_t gm,uintptr_t pc){
+    if(!engine::Ready()||gm!=engine::GameMode()||g_zone.world!=engine::World()||!pc||pc!=engine::LocalPlayerController())return false;
+    return endzone::BlockRestart56(pc);
+}
+
+bool DeathReady(uintptr_t pawn) {
+    const auto pc=engine::LocalPlayerController();
+    return pawn && engine::IsLive(pc) && mem::ReadOr<uint32_t>(pc+0x244)==pawn && g_zone.world==engine::World() && g_zone.inProgress && g_zone.missionLoaded &&
+        g_zone.setupPawn==pawn && g_zone.releasedPawn==pawn && IsZone(engine::GameMode());
 }
 
 void Tick() {
     static bool busy = false, patched = false;  // engine calls below come back through ProcessEvent
     static ULONGLONG next = 0;
-    if (busy || !engine::Ready()) return;
+    if (busy || !engine::Ready() || endzone::ReturnLoading()) return;
     ULONGLONG now = GetTickCount64();
-    if (now < next) return;
+    const bool maintenance=now>=next;
+    if(!maintenance){
+        if(!patched||!g_on.director||!g_zone.missionLoaded||now<g_nextDirectorWork)return;
+        // Never run cached world state after travel, or run local AI on a joined client.
+        if(!g_zone.world||engine::World()!=g_zone.world||!director::Ready()||net::IsClient())return;
+        auto state=engine::GameState();
+        if(!engine::IsLive(state))return;
+        auto gameplayState=At<uint8_t>(state,GameStateGameplayState);
+        if(gameplayState==2||gameplayState==4)return;
+        busy=true;
+        TickTimer timer;QueryPerformanceCounter(&timer.start);timer.last=timer.start;g_timer=&timer;
+        DirectorWork(now,gameplayState);
+        g_timer=nullptr;
+        LARGE_INTEGER end;QueryPerformanceCounter(&end);
+        const double total=Milliseconds(timer.start,end);
+        static ULONGLONG nextDirectorSlowLog=0;
+        if(total>kSlowTickMs&&now>=nextDirectorSlowLog){nextDirectorSlowLog=now+kSlowTickLogMs;LOG("game: a slow AI slice, %.1f ms (%s: %.1f ms)",total,timer.slowest,timer.slowestMs);}
+        busy=false;
+        return;
+    }
     busy = true;
     next = now + kTickMs;
     if (!patched) {  // call sites are rewritten on the thread that runs them
@@ -577,8 +978,15 @@ void Tick() {
         director::PatchCallSites();
         objectives::PatchDeposit();
         gameplay::PatchCallSites();
+        LOG("loadout: shield defended query %s",loadout::PatchOutpostShield()?"hooked":"NOT hooked");
         net::PatchCallSites();
+        legacyvoice::InstallNativeAudio();
+        gadget54::Install();
+        debugstore::Install();
+        player::InstallHarvestUi();
+        player::InstallFrontendVariantHook();
     }
+    SyncWorld();
     std::vector<std::function<void()>> queue;
     {
         std::lock_guard<std::recursive_mutex> guard(engine::Lock());
@@ -588,8 +996,12 @@ void Tick() {
     QueryPerformanceCounter(&timer.start);
     timer.last = timer.start;
     g_timer = &timer;
-    for (auto& action : queue) action();
+    const auto queueWorld=engine::World();
+    for (auto& action : queue){if(engine::World()!=queueWorld||endzone::ReturnLoading())break;action();}
     Mark("commands and queued work");
+    if(!gadget54::original){static ULONGLONG nextGadget54=0;if(now>=nextGadget54){nextGadget54=now+5000;gadget54::Install();}}
+    gadget54::Tick();
+    legacyvoice::TickPitch54();
     Advance(now);
     g_timer = nullptr;
     LARGE_INTEGER end;
@@ -604,7 +1016,8 @@ void Tick() {
 }
 
 bool Command(const std::string& cmd, const std::string& arg) {
-    if (cmd == "fix") {
+    if(cmd=="legacyclock"){if(arg=="on"||arg=="off")g_legacyClock32=arg=="on";LOG("legacyclock: %s",g_legacyClock32?"on":"off");}
+    else if (cmd == "fix") {
         size_t space = arg.find(' ');
         std::string name = arg.substr(0, space), value = space == std::string::npos ? "" : arg.substr(space + 1);
         for (auto& s : kSwitches) {
@@ -619,8 +1032,47 @@ bool Command(const std::string& cmd, const std::string& arg) {
             if (IsZone(engine::GameMode())) LoadMission(path);
             else LOG("game: missions load only in a zone (travel there first)");
         });
+    } else if (cmd == "sidequest") {
+        g_queue.push_back([arg] {
+            if(arg.empty()||arg=="list") {
+                int count=0;for(auto path:otassets::SideMissions){if(!path)break;LOG("sidequest candidate: %ls",path);++count;}
+                LOG("sidequest: %d indexed candidates; sidequest load <exact asset name> (experimental, normal zones only)",count);return;
+            }
+            if(arg.rfind("load ",0)!=0){LOG("sidequest: use list or load <exact asset name>");return;}
+            if(!g_zone.missionLoaded||!IsZone(engine::GameMode())||Tutorial()||Outpost()){LOG("sidequest: wait for a normal mission to start");return;}
+            std::string name=arg.substr(5);std::wstring wanted(name.begin(),name.end()),chosen;
+            for(auto path:otassets::SideMissions){if(!path)break;std::wstring candidate(path);auto dot=candidate.rfind(L'.');if(candidate==wanted||(dot!=std::wstring::npos&&candidate.substr(dot+1)==wanted)){if(!chosen.empty()){LOG("sidequest: ambiguous name, use full path");return;}chosen=candidate;}}
+            if(chosen.empty()){LOG("sidequest: no indexed candidate with that name");return;}
+            auto info=engine::Load(chosen);
+            // Same secondary flag used by endzone.cpp; refuse primary assets and wrong classes.
+            if(!engine::IsLive(info)||!engine::IsA(info,"FortMissionInfo")||!mem::ReadOr<uint8_t>(info+0x34)){LOG("sidequest: candidate is not a secondary FortMissionInfo; not loaded");return;}
+            for(auto m:engine::FindAllA("FortMission"))if(engine::IsLive(m)&&mem::ReadOr<uint32_t>(m+0x24C)==info){LOG("sidequest: already loaded");return;}
+            LoadMission(chosen);LOG("sidequest: native LoadMission submitted for %ls; objectives and reward completion not yet validated",chosen.c_str());
+        });
+    } else if (cmd == "patrolassets") {
+        g_queue.push_back([] {int n=0;for(auto p:otassets::PatrolAssets){if(!p)break;LOG("patrol asset: %ls",p);++n;}LOG("patrol assets: %d",n);n=0;for(auto p:otassets::SpawnGroups){if(!p)break;LOG("spawn-group asset: %ls",p);++n;}LOG("spawn-group assets: %d",n);});
+    } else if (cmd == "harvestrestore") {
+        g_queue.push_back([] {player::RestoreHarvestTool();});
+    } else if (cmd == "nightstatus") {
+        g_queue.push_back([] {director::NightStatus();});
+    } else if (cmd == "nightphase") {
+        if(arg=="night"||arg=="day")g_queue.push_back([arg] {director::DebugNightPhase(arg=="night");});
+        else LOG("nightphase: use cheatscript nightphase day or night");
+    } else if (cmd == "nightnotice") {
+        g_queue.push_back([] {otsafety::NightNotice(engine::LocalPlayerController());});
+    } else if (cmd == "alarmnotice") {
+        g_queue.push_back([] {otsafety::AlarmNotice();});
     } else if (cmd == "play") {
         trace::Execute(std::string("travel ") + kPlayUrl);
+    } else if (cmd == "replenishment") {
+        g_queue.push_back([] {
+            if(!engine::IsA(engine::GameMode(),"FortGameModeFrontEnd")){LOG("replenishment: start this mode from Homebase");return;}
+            if(g_replenishmentRequested||g_replenishmentActive){LOG("replenishment: a round is already queued or active");return;}
+            g_replenishmentRequested=true;
+            LOG("resupply: opening the dedicated Resupply tile; invite teammates before launching");
+            lobby::PlayFromTab("Resupply");
+            if(!lobby::LaunchPending()){g_replenishmentRequested=false;LOG("resupply: couldn't open the launch screen; open the Play tab and try again");}
+        });
     } else if (cmd == "director") {
         g_queue.push_back([] { director::Spawn(); });
     } else if (cmd == "nav") {
@@ -678,6 +1130,8 @@ bool Command(const std::string& cmd, const std::string& arg) {
         g_queue.push_back([arg] { net::InspectDestroyed(arg); });
     } else if (cmd == "gadget" && !arg.empty()) {
         g_queue.push_back([arg] { loadout::GiveLobbyGadget(arg); });
+    } else if (cmd == "announcer") {
+        g_queue.push_back([arg] { legacyvoice::Command(arg); });
     } else if (cmd == "feedback" && !arg.empty()) {
         g_queue.push_back([arg] { player::TestFeedback(arg); });
     } else if (cmd == "editcheck") {

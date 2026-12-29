@@ -4,7 +4,7 @@ name: Build
 
 on:
   push:
-    branches: [main]
+    branches: [main, port/fortress-full-feature-set]
     tags: ["v*"]
   pull_request:
   workflow_dispatch:

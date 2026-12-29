@@ -1,10 +1,15 @@
+#include "update21_policy.h"
 #include "trace.h"
+#include "cooldown53.h"
+#include "debugstore.h"
+#include "legacy_voice.h"
 #include "dump.h"
 #include "engine.h"
 #include "game.h"
 #include "hook.h"
 #include "log.h"
 #include "memory.h"
+#include "director_safety.h"
 #include "mission.h"
 #include "ue.h"
 #include <windows.h>
@@ -71,6 +76,7 @@ static const char* kCounted[] = {
     "BuildingFoundation", "PlayerStart", "FortPlayerController", "FortPlayerPawn", "FortAIPawn",
 };
 constexpr int kCallsLoggedPerPair = 20;
+static bool g_verbose33=false;
 
 using ProcessEventFn = void(__fastcall*)(uintptr_t object, void* edx, uintptr_t function, void* params);
 static ProcessEventFn g_original = nullptr;
@@ -85,6 +91,10 @@ struct NamedInfo {
     std::string name;
     bool watched = false;
     bool readyCheck = false;  // this is GameMode.ReadyToStartMatch
+    bool legacyAudio = false;
+    bool legacyNotify = false;
+    bool weakSetup=false, harvestMove=false, harvestSwap=false, harvestAccept=false, harvestDrop=false, dayPhase=false, debugPurchase=false, markApply=false;
+    bool heroSlots49 = false, heroChat50 = false, cooldown53 = false;
     bool muzzle = false;      // a weapon's GetMuzzleLocation (its answer is checked after the call)
     bool urlParam = false;    // the name matches kUrlFunctions
     int event = 0;            // a function the mission code reacts to (game::EventFor)
@@ -120,9 +130,21 @@ static NamedInfo& Lookup(std::unordered_map<uintptr_t, NamedInfo>& cache, uintpt
         info.name = full ? ue::PathName(object) : ue::ObjectName(object);
         info.watched = Watched(info.name);
         info.readyCheck = info.name == kReadyToStartMatch;
+        info.dayPhase=full&&info.name=="/Script/FortniteGame.FortAIDirector.OnDayPhaseChanged";
+        info.weakSetup=full&&info.name=="/Script/FortniteGame.FortPlayerController.ServerSetupWeakSpotsOnBuildingActor";
+        info.harvestMove=full&&info.name=="/Script/FortniteGame.FortQuickBars.ServerAddItemInternal";
+        info.harvestSwap=full&&(info.name=="/Script/FortniteGame.FortQuickBars.ServerSwapItemsInternal"||info.name=="/Script/FortniteGame.FortQuickBars.ServerSwapItems");
+        info.harvestAccept=full&&info.name.substr(info.name.rfind('.')+1)=="WillQuickBarAcceptItem";
+        info.harvestDrop=full&&info.name.substr(info.name.rfind('.')+1)=="DropItemOnQuickBar";
+        info.debugPurchase=full&&info.name.rfind("/Script/FortniteGame.",0)==0&&info.name.substr(info.name.rfind('.')+1)=="PurchaseRealMoneyCatalogEntry";
+        const auto shortName=info.name.substr(info.name.rfind('.')+1);
+        info.heroSlots49=full&&shortName=="GetEmptyHeroSlots"&&info.name.find("FortHeroManagementContext.")!=std::string::npos;
+        info.cooldown53=full&& (info.name=="/Script/GameplayAbilities.AbilitySystemComponent.TryActivateAbility"||info.name=="/Script/GameplayAbilities.AbilitySystemComponent.ServerTryActivateAbility");
+        info.heroChat50=full&&info.name.find("Chat")!=std::string::npos&&(shortName.find("Send")!=std::string::npos||shortName.find("Submit")!=std::string::npos||shortName.find("Committed")!=std::string::npos)&&shortName.find("Receive")==std::string::npos;
+        info.markApply=full&&(info.name=="/Script/GameplayAbilities.AbilitySystemComponent.BP_ApplyGameplayEffectToTarget"||info.name=="/Script/GameplayAbilities.AbilitySystemComponent.BP_ApplyGameplayEffectSpecToTarget"||shortName=="ReceiveExecuteAI"||shortName=="ReceiveExecute"||shortName=="OnActive"||shortName=="WhileActive"||shortName=="OnExecute");
         info.muzzle = full && info.name.size() > 18 && info.name.compare(info.name.size() - 18, 18, ".GetMuzzleLocation") == 0;
         info.urlParam = Matches(info.name.substr(info.name.rfind('.') + 1), kUrlFunctions, std::size(kUrlFunctions));
-        if (full) info.event = game::EventFor(info.name);
+        if (full) { info.event = game::EventFor(info.name); info.legacyAudio = legacyvoice::AudioCall(info.name); info.legacyNotify = legacytts::NotificationCall(info.name); }
     }
     return info;
 }
@@ -140,6 +162,34 @@ static std::string ReadFString(uintptr_t addr) {
         out.push_back(c < 0x80 ? static_cast<char>(c) : '?');
     }
     return out;
+}
+
+// Only outbound chat calls in the local frontend; never log arbitrary chat.
+static void CaptureHeroChat50(uintptr_t fn,void* params) {
+    if(!params||!engine::IsA(engine::GameState(),"FortGameStateFrontEnd"))return;
+    if(engine::Name(fn).find("Committed")!=std::string::npos){
+        // ETextCommit::OnEnter only; losing focus must not replay a command.
+        auto commit=otsafety::FieldOf(fn,"CommitMethod","ByteProperty",1);if(!commit)commit=otsafety::FieldOf(fn,"CommitType","ByteProperty",1);
+        if(!commit||mem::ReadOr<uint8_t>(reinterpret_cast<uintptr_t>(params)+commit.off)!=1)return;
+    }
+    for(const char* name:{"Message","Text","ChatMessage","MessageText","InMessage","InText","NewText","TextToSend","ChatText","MessageString","CommittedText"}) {
+        const auto field=otsafety::FieldOf(fn,name,"StrProperty",12);
+        if(field&&field.size==12&&player::QueueHeroEmote50(ReadFString(reinterpret_cast<uintptr_t>(params)+field.off)))return;
+        const auto text=otsafety::FieldOf(fn,name,"TextProperty");
+        if(!text||text.size<8||text.size>32)continue;
+        const auto conv=engine::FindFunction("/Script/Engine.KismetTextLibrary.Conv_TextToString");
+        const auto lib=engine::FindObject("/Script/Engine.Default__KismetTextLibrary","KismetTextLibrary");
+        const auto in=otsafety::FieldOf(conv,"InText","TextProperty"),out=otsafety::FieldOf(conv,"ReturnValue","StrProperty",12);
+        const int n=otsafety::Params(conv);const auto at=reinterpret_cast<uintptr_t>(params)+text.off;
+        if(!lib||!in||!out||in.size!=text.size||out.size!=12||n<1||n>128||in.off+in.size>n||out.off+out.size>n||(in.off<out.off+out.size&&out.off<in.off+in.size))continue;
+        const auto shared=mem::ReadOr<uint32_t>(at);if(!shared||!mem::Readable(shared,4))continue;
+        alignas(8) unsigned char p[128]{};if(!mem::Copy(p+in.off,at,text.size))continue;
+        engine::ProcessEvent(lib,conv,p);
+        const auto str=reinterpret_cast<uintptr_t>(p+out.off);const auto data=mem::ReadOr<uint32_t>(str);
+        if(data&&!mem::Readable(data,2))mem::Snapshot();
+        const auto value=ReadFString(str);if(data)engine::Free(reinterpret_cast<void*>(static_cast<uintptr_t>(data)));
+        if(player::QueueHeroEmote50(value))return;
+    }
 }
 
 // Native classes, functions and default objects live as long as the process, so engine::FindObject caches them.
@@ -169,6 +219,8 @@ struct PendingCall {
     alignas(4) uint8_t params[64] = {};
     std::function<void(const uint8_t* params)> after;
     std::function<void()> native;
+    uintptr_t originWorld=0;
+    bool travel=false;
 };
 static std::vector<PendingCall> g_pending;
 
@@ -180,7 +232,8 @@ static void Travel(const std::string& url) {
         return;
     }
     PendingCall call;
-    call.object = [pc] { return pc; };
+    call.originWorld=World();call.travel=true;
+    call.object = [pc] { return pc==LocalPlayerController()&&engine::IsLive(pc)?pc:0; };
     call.function = switchLevel;
     call.strings.push_back({ 0, std::wstring(url.begin(), url.end()) });
     g_pending.push_back(std::move(call));
@@ -219,7 +272,8 @@ static void Console(const std::string& command) {
         return;
     }
     PendingCall call;
-    call.object = [kismet] { return kismet; };
+    call.originWorld=World();call.travel=command.rfind("open ",0)==0;
+    call.object = [kismet,pc] { return pc==LocalPlayerController()&&engine::IsLive(pc)?kismet:0; };
     call.function = execute;
     memcpy(call.params, &pc, 4);       // WorldContextObject
     call.strings.push_back({ 4, std::wstring(command.begin(), command.end()) });  // Command
@@ -833,7 +887,7 @@ static void RunCommand(const std::string& line) {
     else if (cmd == "watch") {
         // Watch more calls from now on: functions or classes whose name contains the word (no word: list them).
         if (!arg.empty()) {
-            g_extraWatched.push_back(arg);
+            g_verbose33=true;g_extraWatched.push_back(arg);
             g_functions.clear();  // the cached decisions are made again
             g_classes.clear();
             g_pairs.clear();
@@ -843,9 +897,25 @@ static void RunCommand(const std::string& line) {
         LOG("watch: also watching%s", all.empty() ? " nothing more" : all.c_str());
     } else if (cmd == "pc" && !arg.empty()) CallOnPlayerController(arg);
     else if (cmd == "cheat" && !arg.empty()) Cheat(arg);
+    else if (cmd == "heroemote" && !arg.empty()) {if(!player::QueueHeroEmote50("/"+arg))LOG("hero50: use heroemote dance or heroemote ridethepony in the frontend");}
     else if (cmd == "console" && !arg.empty()) Console(arg);
     else if (cmd == "missiongen" && !arg.empty()) SetMissionGenerator(arg);
     else if (cmd == "missiongen-next" && !arg.empty()) ArmMissionGenerator(arg);
+    else if (cmd == "trap51diag") {
+        // Explicit read-only diagnostics in an outpost; do not spawn, move or
+        // consume any trap until the OT6.5 native attachment schema is known.
+        ListParams("/Script/FortniteGame.FortDecoTool.ServerSpawnDeco");
+        int shown=0;
+        if(game::Outpost())for(auto actor:engine::FindAllA("BuildingTrap")){
+            if(!engine::IsLive(actor)||!engine::IsA(actor,"Actor"))continue;
+            const auto cls=mem::ReadOr<uint32_t>(actor+ue::obj::Class);
+            if(ue::PathName(cls).find("/Game/Building/ActorBlueprints/Trap/")!=0)continue;
+            char addr[32]{};snprintf(addr,sizeof(addr),"0x%08X",static_cast<unsigned>(actor));
+            LOG("trap51: placed trap %s",ue::PathName(actor).c_str());
+            ListProperties({addr});if(++shown>=4)break;
+        }
+        LOG("trap51: inspected %d trap actors; no changes made",shown);
+    }
     else if (cmd == "natives") DumpNatives();
     else if (cmd == "load" && !arg.empty()) Load(arg);
     else if (cmd == "call") CallFunction(Words(arg));
@@ -909,7 +979,7 @@ static void Poll() {
     if (world != lastWorld) {
         lastWorld = world;
         LOG("world is now %s", Describe(world).c_str());
-        stateDue = { now + 3000, now + 15000 };
+        stateDue = g_verbose33 ? std::vector<ULONGLONG>{now+3000,now+15000} : std::vector<ULONGLONG>{};
     }
     if (!stateDue.empty() && now >= stateDue.front()) {
         stateDue.erase(stateDue.begin());
@@ -925,15 +995,18 @@ static void Poll() {
 struct CallInfo {
     bool readyCheck;  // GameMode.ReadyToStartMatch, whose answer the hook reads after the call
     int event;        // a call the mission code reacts to
-    bool muzzle;      // a weapon's GetMuzzleLocation, whose answer weapons.cpp may correct after the call
+    bool legacyAudio;
+    bool legacyNotify;
+    bool weakSetup,harvestMove,harvestSwap,dayPhase,harvestAccept,harvestDrop,debugPurchase,markApply;
+    bool muzzle,heroSlots49,heroChat50,cooldown53;      // a weapon's GetMuzzleLocation, whose answer weapons.cpp may correct after the call
 };
 
 static CallInfo OnCall(uintptr_t object, uintptr_t function, void* params) {
     NamedInfo& fn = Lookup(g_functions, function, true);
-    CallInfo info{ fn.readyCheck, fn.event, fn.muzzle };
+    CallInfo info{ fn.readyCheck, fn.event, fn.legacyAudio, fn.legacyNotify, fn.weakSetup,fn.harvestMove,fn.harvestSwap,fn.dayPhase,fn.harvestAccept,fn.harvestDrop,fn.debugPurchase,fn.markApply,fn.muzzle,fn.heroSlots49,fn.heroChat50,fn.cooldown53 };
 
-    // Capture the actual integer delivered by the score HUD event. Resolve the parameter by
-    // reflection instead of assuming a hard-coded UFunction parameter offset.
+    // Keep the score probe from main while retaining this branch's verbose-trace gating.
+    // Resolve integer parameter offsets from Unreal reflection; do not hard-code a struct layout.
     if (params && (fn.name.find("OnScoreChanged") != std::string::npos ||
                    fn.name.find("OnScoreStatChanged") != std::string::npos ||
                    fn.name.find("EndPrimaryMission") != std::string::npos)) {
@@ -950,7 +1023,10 @@ static CallInfo OnCall(uintptr_t object, uintptr_t function, void* params) {
             }
         }
     }
-    if (fn.calls++ == 0 && g_seen) {
+
+    const bool first=fn.calls++==0;
+    if(!g_verbose33)return info;
+    if (first && g_seen) {
         uintptr_t cls = mem::ReadOr<uint32_t>(object + ue::obj::Class);
         fprintf(g_seen, "%s  (on %s)\n", fn.name.c_str(), ue::ObjectName(cls).c_str());
     }
@@ -970,6 +1046,7 @@ static CallInfo OnCall(uintptr_t object, uintptr_t function, void* params) {
 
 static void RunPending(std::vector<PendingCall>& calls) {
     for (PendingCall& call : calls) {
+        if(!ot21::PendingWorld(call.originWorld,World()))continue;
         if (call.native) {
             call.native();
             continue;
@@ -980,7 +1057,7 @@ static void RunPending(std::vector<PendingCall>& calls) {
             target = call.object();
             if (!target) LOG("call skipped: no object for %s", ue::PathName(call.function).c_str());
         }
-        if (!target) continue;
+        if (!engine::IsLive(target)||!engine::IsLive(call.function)) continue;
         for (auto& [offset, text] : call.strings) {
             int32_t num = static_cast<int32_t>(text.size() + 1);
             FString param{ text.c_str(), num, num };
@@ -995,24 +1072,78 @@ static void RunPending(std::vector<PendingCall>& calls) {
 }
 
 static void __fastcall ProcessEventHook(uintptr_t object, void* edx, uintptr_t function, void* params) {
+    static thread_local unsigned eventDepth=0;
+    static thread_local bool tickSeen=false;
+    if(!eventDepth)tickSeen=false;
+    struct DepthGuard{unsigned& n;explicit DepthGuard(unsigned& v):n(v){++n;}~DepthGuard(){--n;}} depth(eventDepth);
     std::vector<PendingCall> calls;
     CallInfo info;
     bool gameThread = GetCurrentThreadId() == g_gameThread;
+    uintptr_t eventWorld=0;
+    bool plainNested=false;
     {
         std::lock_guard<std::recursive_mutex> guard(engine::Lock());
         info = OnCall(object, function, params);
-        if (gameThread) {
-            if (g_nextGenerator.armed) ApplyArmedGenerator();
-            Poll();
-            calls.swap(g_pending);
+        if(gameThread&&game::IsWorldTickEvent(info.event))tickSeen=true;
+        // Native AI/animation events often nest thousands of no-op callbacks. Do not
+        // poll the world or run the restoration pump for an unhandled nested call.
+        plainNested=!g_verbose33&&eventDepth>1&&!info.event&&!info.readyCheck&&!info.muzzle&&!info.legacyAudio&&!info.legacyNotify&&!info.weakSetup&&!info.harvestMove&&!info.harvestSwap&&!info.dayPhase&&!info.harvestAccept&&!info.harvestDrop&&!info.debugPurchase&&!info.markApply&&!info.cooldown53&&(!gameThread||!g_nextGenerator.armed);
+        if(!plainNested&&gameThread){
+            eventWorld=engine::Ready()?engine::World():0;
+            if(!endzone::ReturnLoading()){
+                if (g_nextGenerator.armed) ApplyArmedGenerator();
+                if(eventDepth==1)Poll();
+            }
         }
     }
-    if (!calls.empty()) RunPending(calls);
-    if (gameThread) {
-        game::Tick();
-        if (info.event) game::OnEvent(info.event, object, params);
+    // During return loading, execute original client events only. No restoration callbacks,
+    // asset loads, pending commands or frontend hero writes on a half-constructed world.
+    if(gameThread&&endzone::ReturnLoading()){
+        if(eventDepth==1){std::lock_guard<std::recursive_mutex> guard(engine::Lock());g_pending.clear();}
+        g_original(object,edx,function,params);
+        if(eventDepth==1)endzone::ObserveReturnLoading(tickSeen);
+        return;
     }
-    g_original(object, edx, function, params);
+    if(gameThread&&game::SuppressClockDebug52()){
+        const auto name=engine::Name(function);
+        if(name=="ClientMessage"||name=="SendTextNotification"||name=="PrintString"||name=="PrintText")return;
+    }
+    if(gameThread&&info.heroChat50)CaptureHeroChat50(function,params);
+    const auto activation53=gameThread&&info.cooldown53?cooldown53::Inspect(object,function,params):cooldown53::Activation{};
+    if(cooldown53::Block(activation53,params))return;
+    if(plainNested){g_original(object,edx,function,params);if(gameThread&&info.heroSlots49)player::AfterHeroSlots49(object,function,params);return;}
+    if (gameThread) {
+        if (info.event) {
+            game::OnEvent(info.event, object, params);
+            game::BeforeEvent(info.event,object,function,params);
+        }
+    }
+    if(gameThread&&info.event&&game::DeferLeaveEvent(info.event,object))return;
+    if(gameThread&&eventWorld&&eventWorld!=engine::World())return;
+    if(gameThread&&info.debugPurchase&&debugstore::Handle(function,params))return;
+    if(gameThread&&!net::IsClient()&&info.markApply&&director::RejectTakerMark(object,function,params))return;
+    if(gameThread&&info.dayPhase)director::ObserveDayPhase(object,function,params);
+    if(gameThread&&!net::IsClient()&&info.weakSetup){
+        if(params){auto f=otsafety::FieldOf(function,"BuildingActor","ObjectProperty",4);if(!f)f=otsafety::FieldOf(function,"BuildingSMActor","ObjectProperty",4);
+            if(f){auto actor=mem::ReadOr<uint32_t>(reinterpret_cast<uintptr_t>(params)+f.off);if(engine::IsLive(actor)&&engine::IsA(actor,"BuildingActor")){auto cls=mem::ReadOr<uint32_t>(actor+0xC);auto flag=reflected::Boolean(cls,"bAllowWeakSpots",mem::ReadOr<int32_t>(cls+0x28));reflected::Set(flag,actor,false);}}}
+        return;
+    }
+    if(gameThread&&!net::IsClient()&&(info.harvestMove||info.harvestSwap)&&player::HarvestSlotMove(object,function,params,info.harvestSwap))return;
+    if(gameThread&&info.harvestDrop&&player::HarvestUi(function,params,true))return;
+    if(gameThread&&info.legacyNotify)legacytts::CaptureNotification(function,params);
+    const auto presentation52 = gameThread&&info.legacyNotify ? legacytts::AnnouncerPresentation52(function,params,object) : legacytts::Presentation52{};
+    const auto pitch52 = gameThread && info.legacyAudio ? legacyvoice::HeroPitch52(object,function,params) : legacyvoice::Swap{};
+    const auto voice = gameThread && info.legacyAudio ? legacyvoice::Before(object,function,params) : legacyvoice::Swap{};
+    {const bool prior=legacyvoice::g_pitchApplied53;if(pitch52.slot)legacyvoice::g_pitchApplied53=true;
+    g_original(object, edx, function, params);legacyvoice::g_pitchApplied53=prior;}
+    cooldown53::Finish(activation53,params);
+    pitch52.Restore();
+    presentation52.Restore();
+    if(gameThread&&info.heroSlots49)player::AfterHeroSlots49(object,function,params);
+    if(eventWorld&&engine::World()!=eventWorld)return;
+    voice.Restore();
+    if(gameThread&&info.harvestAccept)player::HarvestUi(function,params,false);
+    if(gameThread && info.event) game::AfterEvent(info.event,object,function,params);
     if (info.muzzle && params) weapons::AfterMuzzleLocation(object, static_cast<float*>(params));
 
     // ReadyToStartMatch's only parameter is its bool return value.
@@ -1024,6 +1155,22 @@ static void __fastcall ProcessEventHook(uintptr_t object, void* edx, uintptr_t f
             LOG("ReadyToStartMatch on %s now returns %s", ue::ClassName(object).c_str(), now ? "true" : "false");
             last = now;
         }
+    }
+    if(gameThread&&eventDepth==1&&engine::Ready()){
+        if(eventWorld&&engine::World()!=eventWorld)return;
+        game::Tick();
+        if(tickSeen&&eventWorld&&engine::World()==eventWorld&&!net::IsClient()){static ULONGLONG nextEnd=0;auto now=GetTickCount64();if(now>=nextEnd){nextEnd=now+100;endzone::OnWorldTick();}}
+        // Never open a world from inside an inventory/UI ProcessEvent. Wait for a real actor tick.
+        if(eventWorld&&engine::World()!=eventWorld)return;
+        {
+            std::lock_guard<std::recursive_mutex> guard(engine::Lock());
+            const bool tick=tickSeen;
+            for(auto it=g_pending.begin();it!=g_pending.end();){
+                if(it->travel&&!tick){++it;continue;}
+                calls.push_back(std::move(*it));it=g_pending.erase(it);
+            }
+        }
+        if(!calls.empty())RunPending(calls);
     }
 }
 
@@ -1051,7 +1198,10 @@ static DWORD FindGameThread() {
 
 bool Start(const std::wstring& dir) {
     g_dir = dir;
+    wchar_t traceFlag[8]{};
+    g_verbose33=GetEnvironmentVariableW(L"OT65_VERBOSE_TRACE",traceFlag,8)>0&&traceFlag[0]==L'1';
     g_gameThread = FindGameThread();
+    LOG("trace: detailed per-call tracing %s (watch enables it)",g_verbose33?"enabled":"disabled");
     g_seen = _wfopen((dir + L"seen.log").c_str(), L"w");
     DeleteFileW((dir + L"command.txt").c_str());  // a stale command from an earlier run must not fire now
     LOG("game thread %lu", g_gameThread);

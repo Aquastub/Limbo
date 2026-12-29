@@ -94,15 +94,21 @@ uintptr_t PawnOf(uintptr_t controller) {
 
 uintptr_t FindObject(const std::string& path, const char* className) {
     std::lock_guard<std::recursive_mutex> guard(Lock());
-    static std::map<std::string, uintptr_t> found;
-    auto it = found.find(path);
-    if (it != found.end()) return it->second;
+    struct Entry {uintptr_t object=0; ULONGLONG retry=0;};
+    static std::map<std::pair<std::string,std::string>,Entry> found;
+    auto key=std::make_pair(path,std::string(className));
+    auto& entry=found[key];
+    if(entry.object&&IsLive(entry.object))return entry.object;
+    const auto now=GetTickCount64();if(now<entry.retry)return 0;
+    entry.object=0;
+    const auto dot=path.rfind('.');const auto leaf=dot==std::string::npos?path:path.substr(dot+1);
     ue::Refresh();
+    // FName first: only an exact leaf can have the requested full path.
     for (int32_t i = 0; i < ue::g.numObjects; i++) {
-        uintptr_t object = ue::ObjectAt(i);
-        if (object && ue::ClassName(object) == className && ue::PathName(object) == path) return found[path] = object;
+        uintptr_t object=ue::ObjectAt(i);
+        if(object&&ue::ObjectName(object)==leaf&&ue::ClassName(object)==className&&ue::PathName(object)==path){entry.object=object;entry.retry=0;return object;}
     }
-    return 0;
+    entry.retry=now+3000;return 0;
 }
 
 uintptr_t FindFunction(const std::string& path) {
@@ -115,34 +121,44 @@ uintptr_t FindClass(const std::string& path) {
 
 uintptr_t FindFunctionOn(uintptr_t cls, const char* name) {
     std::lock_guard<std::recursive_mutex> guard(Lock());
-    static std::map<std::pair<uintptr_t, std::string>, uintptr_t> found;
+    struct Entry {uintptr_t value=0;int32_t index=-1,name=-1;uint32_t children=0;ULONGLONG retry=0;};
+    static std::map<std::pair<uintptr_t,std::string>,Entry> found;
     auto key = std::make_pair(cls, std::string(name));
-    auto it = found.find(key);
-    if (it != found.end()) return it->second;
+    if(!cls)return 0;
+    auto& e=found[key];const auto now=GetTickCount64();
+    const auto index=mem::ReadOr<int32_t>(cls+ue::obj::Index,-1),nameIndex=mem::ReadOr<int32_t>(cls+ue::obj::Name,-1);
+    const auto children=mem::ReadOr<uint32_t>(cls+StructChildren);
+    if(e.index==index&&e.name==nameIndex&&e.children==children){if(e.value&&IsLive(e.value))return e.value;if(now<e.retry)return 0;}
+    e=Entry{0,index,nameIndex,children,0};
     for (uintptr_t c = cls; c; c = mem::ReadOr<uint32_t>(c + ue::strct::Super)) {
         for (uintptr_t field = mem::ReadOr<uint32_t>(c + StructChildren); field;
              field = mem::ReadOr<uint32_t>(field + FieldNext)) {
-            if (ue::ObjectName(field) == name && ue::ClassName(field) == "Function") return found[key] = field;
+            if (ue::ObjectName(field) == name && ue::ClassName(field) == "Function") return e.value = field;
         }
     }
-    return 0;
+    e.retry=now+3000;return 0;
 }
 
 uintptr_t FindPropertyOn(uintptr_t cls, const char* name) {
     std::lock_guard<std::recursive_mutex> guard(Lock());
-    static std::map<std::pair<uintptr_t, std::string>, uintptr_t> found;
+    struct Entry {uintptr_t value=0;int32_t index=-1,name=-1;uint32_t children=0;ULONGLONG retry=0;};
+    static std::map<std::pair<uintptr_t,std::string>,Entry> found;
     auto key = std::make_pair(cls, std::string(name));
-    auto it = found.find(key);
-    if (it != found.end()) return it->second;
+    if(!cls)return 0;
+    auto& e=found[key];const auto now=GetTickCount64();
+    const auto index=mem::ReadOr<int32_t>(cls+ue::obj::Index,-1),nameIndex=mem::ReadOr<int32_t>(cls+ue::obj::Name,-1);
+    const auto children=mem::ReadOr<uint32_t>(cls+StructChildren);
+    if(e.index==index&&e.name==nameIndex&&e.children==children){if(e.value&&IsLive(e.value))return e.value;if(now<e.retry)return 0;}
+    e=Entry{0,index,nameIndex,children,0};
     for (uintptr_t c = cls; c; c = mem::ReadOr<uint32_t>(c + ue::strct::Super)) {
         for (uintptr_t field = mem::ReadOr<uint32_t>(c + StructChildren); field;
              field = mem::ReadOr<uint32_t>(field + FieldNext)) {
             std::string type = ue::ClassName(field);
             if (ue::ObjectName(field) == name && type.size() > 8 && type.compare(type.size() - 8, 8, "Property") == 0)
-                return found[key] = field;
+                return e.value = field;
         }
     }
-    return 0;
+    e.retry=now+3000;return 0;
 }
 
 uintptr_t Load(const std::wstring& path) {

@@ -1,7 +1,15 @@
+#include "feedback53.h"
 #include "engine.h"
+#include "memory.h"
+#include "shield_recovery.h"
 #include "log.h"
 #include "mission.h"
 #include <cstring>
+#include <map>
+#include <limits>
+#include <cmath>
+#include <algorithm>
+#include <windows.h>
 
 namespace gameplay {
 
@@ -47,6 +55,29 @@ constexpr uint8_t kModOverride = 3, kMagnitudeScalableFloat = 0;
 uintptr_t g_lastRefused = 0;  // the piece last logged as not editable
 int g_damageLogged = 0;       // environment damage is logged this many times (a blueprint hazard can hit every tick)
 constexpr int kDamageLogLimit = 30;
+shield_recovery::State g_shieldRegen;
+uintptr_t g_regenWorld=0,g_regenPawn=0;
+bool g_regenLogged=false;
+// Original interaction query: local UI tests BlueprintCanInteract through this call.
+bool __fastcall AmplifierCanInteract(uintptr_t actor,void*,uintptr_t instigator) {
+    auto original=reinterpret_cast<bool(__thiscall*)(uintptr_t,uintptr_t)>(engine::Va(0x0091fd70));
+    auto pc=engine::LocalPlayerController();
+    if(game::Outpost() && !net::IsClient() && pc && (instigator==pc || instigator==engine::PawnOf(pc))) {
+        if(objectives::ShieldInteractionBlocked(actor)) return false;
+        if(objectives::ReadyAmplifier(actor,pc)) return true;
+    }
+    if(game::Outpost() && !net::IsClient() && pc && (instigator==pc || instigator==engine::PawnOf(pc)) &&
+       engine::IsA(actor,"BP_StormShield_Amplifier_C") && actor==objectives::NextAmplifier(pc)) {
+        auto item=loadout::AmplifierDefinition();
+        if(item && player::CountItems(pc,item)>0) {
+            static uintptr_t last=0;
+            if(last!=actor){last=actor;LOG("gameplay: amplifier interaction allowed for %s",engine::Name(actor).c_str());}
+            return true;
+        }
+    }
+    return original(actor,instigator);
+}
+
 
 bool __fastcall CanBeEdited(uintptr_t building, void*) {
     uint8_t& animation = At<uint8_t>(building, BuildingAnimType);
@@ -57,7 +88,10 @@ bool __fastcall CanBeEdited(uintptr_t building, void*) {
     bool editable = reinterpret_cast<bool(__thiscall*)(uintptr_t)>(engine::Va(kCanBeEdited))(building);
     animation = playing;
     bits |= constructing;
-    if (!editable && building != g_lastRefused) {
+    static ULONGLONG nextRefusalLog=0;
+    const auto now=GetTickCount64();
+    if (!editable && building != g_lastRefused && now>=nextRefusalLog) {
+        nextRefusalLog=now+5000;
         g_lastRefused = building;
         LOG("gameplay: %s can't be edited: player buildable %d, edit pattern %s, edit support %s, editing %s, blocked by %s, "
             "under construction %d, destroyed %d", engine::Name(building).c_str(), (At<uint8_t>(building, BuildingFlags) & BuildingPlayerBuildable) != 0,
@@ -123,6 +157,47 @@ void __cdecl EnvironmentDamage(uintptr_t target, float damage, TagContainer tags
     if (tags.parents.data) engine::Free(reinterpret_cast<void*>(tags.parents.data));
 }
 
+// The original fall curve already calculated the damage at 00820431. Some client-only builds
+// cannot execute its GE consistently; apply the calculated amount once, shield first.
+void __cdecl FallDamage(uintptr_t target, float damage, TagContainer tags, uintptr_t effectClass) {
+    uintptr_t health = engine::IsA(target, "FortPawn") ? At<uint32_t>(target, 0x754) : 0;
+    if (!engine::IsLive(health) || !std::isfinite(damage) || damage <= 0.0f) {
+        EnvironmentDamage(target, damage, tags, effectClass);
+        return;
+    }
+    const float oldHealth = At<float>(health, 0x20), oldShield = (std::max)(0.0f, At<float>(health, 0x28));
+    // Consume shield first, with excess damage applied to health. Do not rely on the partially functional GE.
+    const float shield = (std::max)(0.0f, oldShield - damage);
+    const float hp = (std::max)(0.0f, oldHealth - (std::max)(0.0f, damage - oldShield));
+    if (tags.tags.data) engine::Free(reinterpret_cast<void*>(tags.tags.data));
+    if (tags.parents.data) engine::Free(reinterpret_cast<void*>(tags.parents.data));
+    if (oldHealth <= 0.0f || net::IsClient()) return;
+    const char* setClass = "/Script/FortniteGame.FortHealthSet";
+    if (At<float>(health,0x28) > shield) {
+        player::SetAttribute(target,setClass,"CurrentShield",shield);
+        if (At<float>(health,0x28) > shield) At<float>(health,0x28)=shield;
+        uintptr_t notify=engine::FindFunction("/Script/FortniteGame.FortHealthSet.OnRep_CurrentShield");
+        if(notify) engine::ProcessEvent(health,notify,nullptr);
+    }
+    if (At<float>(health,0x20) > hp) {
+        float value=hp;
+        uintptr_t set=engine::FindFunction("/Script/FortniteGame.FortPawn.SetHealth");
+        if(set) engine::ProcessEvent(target,set,&value);
+        if (engine::IsLive(target) && engine::IsLive(health) && At<float>(health,0x20)>hp) {
+            player::SetAttribute(target,setClass,"Health",hp);
+            if(At<float>(health,0x20)>hp) At<float>(health,0x20)=hp;
+            uintptr_t notify=engine::FindFunction("/Script/FortniteGame.FortHealthSet.OnRep_Health");
+            if(notify) engine::ProcessEvent(health,notify,nullptr);
+        }
+    }
+    if(game::Outpost() && engine::IsLive(target) && hp>0 && oldShield>shield && target==engine::PawnOf(engine::LocalPlayerController())) {
+        g_regenPawn=target;g_regenWorld=engine::World();g_regenLogged=false;g_shieldRegen.Arm(GetTickCount64(),hp,shield);
+    }
+    if(hp>0.f && (oldHealth>hp||oldShield>shield))feedback53::Fall(target);
+    LOG("gameplay: fall %.1f, shield %.1f -> %.1f, health %.1f -> %.1f",damage,oldShield,shield,oldHealth,hp);
+    if(hp<=0.0f && engine::IsLive(target) && engine::IsA(target,"FortPlayerPawn")) endzone::OnPlayerDeath(target);
+}
+
 // Deploying an outpost's storm shield: the core's blueprint calls BuildingOutpostStormshieldUpgrade.Build(controller)
 // (006828E0, thiscall, ret 4), which only marks the build pending (+0x952) and has the controller ask the server for the
 // structure (UpgradeStructure -> ServerUpgradeStructure); the server's answer set bBuilt. Nothing answers here, so the
@@ -133,11 +208,33 @@ void __cdecl EnvironmentDamage(uintptr_t target, float damage, TagContainer tags
 constexpr uint32_t kBuildCall = 0x00A21F33, kBuild = 0x006828E0, kEmergencySetBuildFlag = 0x006886A0;
 constexpr int StormshieldBuilt = 0x951;
 
+constexpr uint32_t kCanBuildCall=0x00A223B8,kCanBuild=0x00684650;
+bool __fastcall CanBuildStormshield(uintptr_t core,void*,uintptr_t controller,uint32_t showErrors) {
+    if(!net::IsClient() && engine::IsA(core,"BP_StormShield_Amplifier_C")) {
+        if(core!=objectives::NextAmplifier(controller)) return false;
+        auto item=loadout::AmplifierDefinition();
+        return engine::IsA(item,"FortIngredientItemDefinition") && player::CountItems(controller,item)>=1;
+    }
+    return reinterpret_cast<bool(__thiscall*)(uintptr_t,uintptr_t,uint32_t)>(engine::Va(kCanBuild))(core,controller,showErrors);
+}
 void __fastcall BuildStormshield(uintptr_t core, void*, uintptr_t controller) {
-    if (!controller || At<uint8_t>(core, StormshieldBuilt)) return;
+    if (!engine::IsLive(core) || !controller || At<uint8_t>(core, StormshieldBuilt)) return;
+    if(net::IsClient()) return reinterpret_cast<void(__thiscall*)(uintptr_t,uintptr_t)>(engine::Va(kBuild))(core,controller);
+    if(engine::IsA(core,"BP_StormShield_Amplifier_C")) {
+        if(!CanBuildStormshield(core,nullptr,controller,0)) return;
+        auto item=loadout::AmplifierDefinition();
+        int level=loadout::DefendedOutpostLevel(controller)+1;
+        if(player::RemoveItems(controller,item,1)!=1) return;
+        reinterpret_cast<void(__thiscall*)(uintptr_t,int)>(engine::Va(kEmergencySetBuildFlag))(core,1);
+        if(!engine::IsLive(core) || !At<uint8_t>(core,StormshieldBuilt)) {player::Receive(controller,item,1);return;}
+        loadout::RecordAmplifierInstall(controller,item,level);
+        objectives::AmplifierBuilt(core);
+        return;
+    }
     reinterpret_cast<void(__thiscall*)(uintptr_t, int)>(engine::Va(kEmergencySetBuildFlag))(core, 1);
     LOG("gameplay: %s deployed %s", engine::Name(controller).c_str(), engine::Name(core).c_str());
-    objectives::SucceedInProgress("Mission_OutpostSetup_C");
+    // The core deploy objective is advanced by OutpostTick; do not mark the defense itself won.
+    // No blanket success: completing a deployment must not grant an unplayed defense.
 }
 
 // The building and editing sounds (choosing a piece or material, rotating, edit mode and its tiles, can't build) are UI
@@ -224,12 +321,23 @@ void __fastcall UpgradeStructure(uintptr_t pc, void*, uintptr_t structure) {
     } cost{ structure };
     engine::ProcessEvent(pc, engine::FindFunction("/Script/FortniteGame.FortPlayerControllerOutpost.GetUpgradeStructureCost"), &cost);
     std::string spent;
+    std::map<uintptr_t, int> worldCosts;
+    bool valid = true;
     for (int32_t i = 0; cost.world.data && i < cost.world.num; i++) {
         uintptr_t pair = cost.world.data + static_cast<uintptr_t>(i) * QuantityPairSize;
         uintptr_t item = engine::Load(PairPath(pair));
         int count = At<int32_t>(pair, QuantityPairCount);
-        if (item && count > 0) spent += " " + std::to_string(player::RemoveItems(pc, item, count)) + " " + engine::Name(item);
+        if (!engine::IsA(item, "FortItemDefinition") || count <= 0 || count > (std::numeric_limits<int>::max)() - worldCosts[item]) { valid = false; break; }
+        worldCosts[item] += count;
     }
+    for (const auto& c : worldCosts) if (player::CountItems(pc, c.first) < c.second) valid = false;
+    if (!valid) {
+        FreePairs(cost.world); FreePairs(cost.account);
+        LOG("gameplay: outpost upgrade refused: missing or invalid world costs");
+        return;
+    }
+    player::RefreshOnce refresh;
+    for (const auto& c : worldCosts) spent += " " + std::to_string(player::RemoveItems(pc, c.first, c.second)) + " " + engine::Name(c.first);
     std::vector<std::pair<std::string, int>> accountItems;
     for (int32_t i = 0; cost.account.data && i < cost.account.num; i++) {
         uintptr_t pair = cost.account.data + static_cast<uintptr_t>(i) * QuantityPairSize;
@@ -256,6 +364,12 @@ void __fastcall UpgradeStructure(uintptr_t pc, void*, uintptr_t structure) {
 }
 }  // namespace
 
+bool TryInstallAmplifier(uintptr_t core,uintptr_t controller) {
+    if(!engine::IsLive(core) || !engine::IsA(core,"BP_StormShield_Amplifier_C") || !CanBuildStormshield(core,nullptr,controller,0)) return false;
+    BuildStormshield(core,nullptr,controller);
+    return engine::IsLive(core) && At<uint8_t>(core,StormshieldBuilt);
+}
+
 bool Install() {
     int edits = 0;
     for (uint32_t entry : kCanBeEditedEntries) edits += engine::PatchPointer(entry, kCanBeEdited, reinterpret_cast<void*>(&CanBeEdited));
@@ -263,10 +377,63 @@ bool Install() {
     return edits == static_cast<int>(std::size(kCanBeEditedEntries));
 }
 
+void TickShieldRegen(uint64_t now) {
+    if(!g_shieldRegen.armed) return;
+    auto pc=engine::LocalPlayerController();
+    if(!game::Outpost() || net::IsClient() || engine::World()!=g_regenWorld || !pc || engine::PawnOf(pc)!=g_regenPawn || !engine::IsLive(g_regenPawn)) {g_shieldRegen.armed=false;return;}
+    if(now<g_shieldRegen.lastTick || now-g_shieldRegen.lastTick<250) return;
+    auto health=mem::ReadOr<uint32_t>(g_regenPawn+0x754);
+    if(!engine::IsLive(health)){g_shieldRegen.armed=false;return;}
+    float hp=At<float>(health,0x20), shield=At<float>(health,0x28), maximum=At<float>(health,0x2c);
+    // Use reflected original regen attributes when present; conservative fallback for missing attributes.
+    auto attribute=[&](const char* name,float fallback,float limit) {
+        auto p=engine::FindPropertyOn(At<uint32_t>(health,0xC),name);
+        if(!engine::IsA(p,"FloatProperty")) return fallback;
+        auto off=mem::ReadOr<int32_t>(p+0x3c,-1);
+        if(off<0 || off>0x400) return fallback;
+        float value=mem::ReadOr<float>(health+off,-1);
+        return std::isfinite(value)&&value>=0&&value<=limit?value:fallback;
+    };
+    auto delay=static_cast<uint64_t>(1000.0f*attribute("ShieldRegenDelay",5.0f,120.0f));
+    auto rate=attribute("ShieldRegenRate",maximum*0.05f,maximum);
+    if(rate<=0) rate=maximum*0.05f;
+    float next=g_shieldRegen.Tick(now,hp,shield,maximum,delay,rate);
+    if(next<=shield) return;
+    if(!g_regenLogged){g_regenLogged=true;LOG("gameplay: Outpost shield recovery fallback after fall (delay=%llu ms, rate=%.2f/s)",static_cast<unsigned long long>(delay),rate);}
+    player::SetAttribute(g_regenPawn,"/Script/FortniteGame.FortHealthSet","CurrentShield",next);
+    if(engine::IsLive(health) && At<float>(health,0x28)<next) At<float>(health,0x28)=next;
+    auto notify=engine::FindFunction("/Script/FortniteGame.FortHealthSet.OnRep_CurrentShield");
+    if(notify && engine::IsLive(health)) engine::ProcessEvent(health,notify,nullptr);
+}
+namespace {
+void MoveStorage(uintptr_t vault,uintptr_t pc,uintptr_t item,int count,bool deposit) {
+    if(net::IsClient()) {
+        reinterpret_cast<void(__thiscall*)(uintptr_t,uintptr_t,uintptr_t,int)>(engine::Va(deposit?0x00695490:0x00695430))(vault,pc,item,count);return;
+    }
+    if(!game::Outpost() || !pc || pc!=engine::LocalPlayerController() || !engine::IsA(vault,"BuildingOutpostStorageVault") || At<uint8_t>(pc,0xC8)!=3) return;
+    auto definition=mem::ReadOr<uint32_t>(vault+0x94c);
+    int level=engine::IsA(definition,"FortOutpostItemDefinition")?player::StructureLevel(pc,definition):0;
+    if(level<=0) {LOG("storage: vault not built");return;}
+    int capacity=reinterpret_cast<int(__cdecl*)(int)>(engine::Va(0x0072e230))(level);
+    if(capacity<=0 || capacity>1000) {LOG("storage: invalid native capacity %d at level %d",capacity,level);return;}
+    if(!player::TransferStorage(pc,item,count,deposit,capacity)) LOG("storage: transfer refused (count=%d, capacity=%d, ready=%d)",count,capacity,loadout::StorageReady(pc));
+    else loadout::Save(pc); // queue an absolute backpack+vault snapshot immediately after each balanced transfer
+}
+void __fastcall MoveToStorage(uintptr_t vault,void*,uintptr_t pc,uintptr_t item,int count) {MoveStorage(vault,pc,item,count,true);}
+void __fastcall MoveFromStorage(uintptr_t vault,void*,uintptr_t pc,uintptr_t item,int count) {MoveStorage(vault,pc,item,count,false);}
+}
 void PatchCallSites() {
+    bool deposit=engine::PatchCall(0x00a44b67,0x00695490,reinterpret_cast<void*>(&MoveToStorage));
+    bool retrieve=engine::PatchCall(0x00a44a87,0x00695430,reinterpret_cast<void*>(&MoveFromStorage));
+    LOG("gameplay: storage transfers %d/2 hooked",int(deposit)+int(retrieve));
+    bool prompt=engine::PatchCall(0x00655eb9,0x0091fd70,reinterpret_cast<void*>(&AmplifierCanInteract));
+    LOG("gameplay: amplifier native interaction query %s",prompt?"hooked":"NOT hooked");
     int damage = 0;
-    for (uint32_t site : kEnvironmentDamageCalls) damage += engine::PatchCall(site, kEnvironmentDamage, reinterpret_cast<void*>(&EnvironmentDamage));
+    for (uint32_t site : kEnvironmentDamageCalls) damage += engine::PatchCall(site, kEnvironmentDamage,
+        site == 0x00820431 ? reinterpret_cast<void*>(&FallDamage) : reinterpret_cast<void*>(&EnvironmentDamage));
     LOG("gameplay: %d of %zu environment damage calls restored (falls)", damage, std::size(kEnvironmentDamageCalls));
+    bool canBuild=engine::PatchCall(kCanBuildCall,kCanBuild,reinterpret_cast<void*>(&CanBuildStormshield));
+    LOG("gameplay: amplifier CanBuild %s",canBuild?"hooked":"NOT hooked");
     bool deploy = engine::PatchCall(kBuildCall, kBuild, reinterpret_cast<void*>(&BuildStormshield));
     LOG("gameplay: an outpost's storm shield %s", deploy ? "deploys when used" : "NOT patched (stays unbuilt)");
     bool feedback = engine::PatchCall(kFeedbackSoundCall, kSpawnSoundAttached, reinterpret_cast<void*>(&FeedbackSound));

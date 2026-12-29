@@ -12,15 +12,22 @@
 //   director    spawns the AI director and goal manager and points the compiled-out getters at them
 //   autostart   loads the zone's mission (GateWithBluGlo for now) once the zone and the player are ready
 //   ui          forces the in-game UI if the HUD has not come up 10 s after the player setup
+//   cheats      free building, infinite ammo and 100 BluGlo, for testing
 namespace game {
 
 void Install();  // at startup, before any zone loads
+void RequestResupply();  // called when the dedicated Resupply theater tile is selected
 
 // ProcessEvent calls the mission code reacts to are recognised once per UFunction, by path (0 = none).
 int EventFor(const std::string& functionPath);
+bool IsWorldTickEvent(int event);
+bool SuppressClockDebug52();
 // Both run on the game thread from the ProcessEvent hook, without the tracer's lock, before the original call.
 void OnEvent(int event, uintptr_t object, void* params);
+void BeforeEvent(int event,uintptr_t object,uintptr_t function,void* params);
+void AfterEvent(int event,uintptr_t object,uintptr_t function,void* params);
 void Tick();
+bool DeferLeaveEvent(int event,uintptr_t object);
 
 // Commands from command.txt (run under the tracer's lock); true if `cmd` was one of the mission commands.
 bool Command(const std::string& cmd, const std::string& arg);
