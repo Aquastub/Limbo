@@ -1004,6 +1004,26 @@ struct CallInfo {
 static CallInfo OnCall(uintptr_t object, uintptr_t function, void* params) {
     NamedInfo& fn = Lookup(g_functions, function, true);
     CallInfo info{ fn.readyCheck, fn.event, fn.legacyAudio, fn.legacyNotify, fn.weakSetup,fn.harvestMove,fn.harvestSwap,fn.dayPhase,fn.harvestAccept,fn.harvestDrop,fn.debugPurchase,fn.markApply,fn.muzzle,fn.heroSlots49,fn.heroChat50,fn.cooldown53 };
+
+    // Keep the score probe from main while retaining this branch's verbose-trace gating.
+    // Resolve integer parameter offsets from Unreal reflection; do not hard-code a struct layout.
+    if (params && (fn.name.find("OnScoreChanged") != std::string::npos ||
+                   fn.name.find("OnScoreStatChanged") != std::string::npos ||
+                   fn.name.find("EndPrimaryMission") != std::string::npos)) {
+        for (uintptr_t field = mem::ReadOr<uint32_t>(function + 0x24); field;
+             field = mem::ReadOr<uint32_t>(field + 0x1C)) {
+            if (ue::ClassName(field) != "IntProperty") continue;
+            int offset = mem::ReadOr<int32_t>(field + 0x3C);
+            int32_t value = mem::ReadOr<int32_t>(reinterpret_cast<uintptr_t>(params) + offset);
+            std::string parameter = ue::ObjectName(field);
+            if (parameter == "NewTotalScore" || parameter == "NumMissionPoints" ||
+                fn.name.find("OnScoreStatChanged") != std::string::npos) {
+                LOG("score probe: %s on %s: %s=%d (param +0x%X)",
+                    fn.name.c_str(), ue::FullName(object).c_str(), parameter.c_str(), value, offset);
+            }
+        }
+    }
+
     const bool first=fn.calls++==0;
     if(!g_verbose33)return info;
     if (first && g_seen) {
