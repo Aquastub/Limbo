@@ -136,6 +136,7 @@ void ReportMission(uintptr_t pc) {
                        ",\"score\":" + std::to_string((std::max)(0, g_state.score)) +
                        ",\"missionRunId\":\"" + runId + "\"" +
                        (game::Outpost()?",\"defenseLevel\":"+std::to_string((std::max)(objectives::ObservedDefenseLevel(),g_state.won?g_state.confirmedDefense:0)):"") + "}";
+    LOG("endzone: reporting mission score=%d, runId=%s, victory=%s", g_state.score, runId, g_state.won ? "true" : "false");
     backend::Post(L"/fortnite/api/game/v2/ot65/mission/end", json, [](int status, const std::string& body) {
         LOG("endzone: rewards: the backend answered %d %s", status, body.substr(0, 300).c_str());
     });
