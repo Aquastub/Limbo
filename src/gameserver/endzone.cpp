@@ -128,7 +128,7 @@ void ReportMission(uintptr_t pc) {
         return;
     }
     char runId[96]{};
-    snprintf(runId, sizeof(runId), "%08X-%08X-%llu", GetCurrentProcessId(),
+    snprintf(runId, sizeof(runId), "%08X-%08X-%llu", static_cast<unsigned>(GetCurrentProcessId()),
              static_cast<unsigned>(g_state.world), static_cast<unsigned long long>(g_state.endAt));
     std::string outpost = std::to_string(game::OutpostNumber());
     std::string json = "{\"accountId\":\"" + account + "\",\"theaterId\":\"" + theater + "\",\"missionGuid\":\"" + mission +
