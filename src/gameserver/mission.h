@@ -77,6 +77,7 @@ void ObserveDeathEffects(uintptr_t pawn);
 void ObserveDying(uintptr_t pawn);
 void AfterPlayerDeath(uintptr_t pawn,uintptr_t function,void* params); // native OnDeathServer notification, before the pawn can be destroyed
 void OnHudZoneCompleted();  // NewHUD_C.HandleZoneCompleted ran: the results layer is up
+void ObserveScore(int32_t score); // ScoreWidget.OnScoreChanged: current mission's cumulative score
 void FinishObservedOutpost(uintptr_t mission,int level);
 void Finish(bool won);      // ends the zone now (testing)
 void FinishReplenishment(bool won); // Replenishment results; never grants normal mission rewards

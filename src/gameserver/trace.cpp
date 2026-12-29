@@ -1016,6 +1016,8 @@ static CallInfo OnCall(uintptr_t object, uintptr_t function, void* params) {
             int offset = mem::ReadOr<int32_t>(field + 0x3C);
             int32_t value = mem::ReadOr<int32_t>(reinterpret_cast<uintptr_t>(params) + offset);
             std::string parameter = ue::ObjectName(field);
+            if (parameter == "NewTotalScore" && fn.name.find("OnScoreChanged") != std::string::npos)
+                endzone::ObserveScore(value);
             if (parameter == "NewTotalScore" || parameter == "NumMissionPoints" ||
                 fn.name.find("OnScoreStatChanged") != std::string::npos) {
                 LOG("score probe: %s on %s: %s=%d (param +0x%X)",

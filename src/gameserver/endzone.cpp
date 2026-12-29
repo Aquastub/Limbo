@@ -63,6 +63,7 @@ struct State {
     bool replenishment = false;  // custom result: suppress normal mission rewards and retain a replicated result marker
     bool mouseDown = true;  // a press counts only after a release was seen on the results screen
     int32_t secondsLeft = 0;
+    int32_t score = 0; // cumulative NewTotalScore captured from the mission HUD
     int confirmedDefense=0; // only the native successful primary mission notification or actual defended actor
     uint8_t guid[16] = {};
     ULONGLONG nextDeathPoll = 0, zeroSince = 0;
@@ -126,9 +127,15 @@ void ReportMission(uintptr_t pc) {
             mission.c_str());
         return;
     }
+    char runId[96]{};
+    snprintf(runId, sizeof(runId), "%08X-%08X-%llu", GetCurrentProcessId(),
+             static_cast<unsigned>(g_state.world), static_cast<unsigned long long>(g_state.endAt));
     std::string outpost = std::to_string(game::OutpostNumber());
     std::string json = "{\"accountId\":\"" + account + "\",\"theaterId\":\"" + theater + "\",\"missionGuid\":\"" + mission +
-                       "\",\"victory\":" + (g_state.won ? "true" : "false") + ",\"outpost\":" + outpost + (game::Outpost()?",\"defenseLevel\":"+std::to_string((std::max)(objectives::ObservedDefenseLevel(),g_state.won?g_state.confirmedDefense:0)):"") + "}";
+                       "\",\"victory\":" + (g_state.won ? "true" : "false") + ",\"outpost\":" + outpost +
+                       ",\"score\":" + std::to_string((std::max)(0, g_state.score)) +
+                       ",\"missionRunId\":\"" + runId + "\"" +
+                       (game::Outpost()?",\"defenseLevel\":"+std::to_string((std::max)(objectives::ObservedDefenseLevel(),g_state.won?g_state.confirmedDefense:0)):"") + "}";
     backend::Post(L"/fortnite/api/game/v2/ot65/mission/end", json, [](int status, const std::string& body) {
         LOG("endzone: rewards: the backend answered %d %s", status, body.substr(0, 300).c_str());
     });
@@ -402,6 +409,12 @@ void Reset() {
 
 void OnHudZoneCompleted() {
     g_state.hudShown = true;
+}
+
+void ObserveScore(int32_t score) {
+    if (score < 0 || g_state.stage != kIdle || !IsZone()) return;
+    if (g_state.world && g_state.world != engine::World()) return;
+    g_state.score = score;
 }
 
 // Arm only after a healthy, released pawn has actually entered this mission. Do not interpret
