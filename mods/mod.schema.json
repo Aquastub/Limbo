@@ -1,0 +1,237 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://limbo.local/schemas/mod.schema.json",
+  "title": "Limbo Mod Manifest",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "id",
+    "name",
+    "version",
+    "targetBuild",
+    "content"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{1,63}$"
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 100
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$"
+    },
+    "author": {
+      "type": "string",
+      "maxLength": 100
+    },
+    "description": {
+      "type": "string",
+      "maxLength": 1000
+    },
+    "targetBuild": {
+      "const": "2252016-3240987"
+    },
+    "dependencies": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/dependency"
+      },
+      "uniqueItems": true
+    },
+    "priority": {
+      "type": "integer",
+      "minimum": -1000,
+      "maximum": 1000,
+      "default": 0
+    },
+    "content": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "oneOf": [
+          {
+            "$ref": "#/$defs/weapon"
+          },
+          {
+            "$ref": "#/$defs/map"
+          },
+          {
+            "$ref": "#/$defs/cosmetic"
+          }
+        ]
+      }
+    },
+    "files": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/file"
+      }
+    }
+  },
+  "$defs": {
+    "dependency": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "versionRange"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9._-]{1,63}$"
+        },
+        "versionRange": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        }
+      }
+    },
+    "file": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "sha256"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[a-fA-F0-9]{64}$"
+        }
+      }
+    },
+    "baseContent": {
+      "type": "object",
+      "required": [
+        "type",
+        "assetPath",
+        "container"
+      ],
+      "properties": {
+        "assetPath": {
+          "type": "string",
+          "minLength": 1
+        },
+        "container": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sourceVersion": {
+          "type": "string",
+          "minLength": 1
+        },
+        "adaptedForOt65": {
+          "type": "boolean"
+        }
+      }
+    },
+    "weapon": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/baseContent"
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "baseItemDefinition"
+          ],
+          "properties": {
+            "type": {
+              "const": "weapon"
+            },
+            "baseItemDefinition": {
+              "type": "string",
+              "minLength": 1
+            },
+            "dataAsset": {
+              "type": "string"
+            },
+            "requiredAnimations": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "requiredEffects": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "map": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/baseContent"
+        },
+        {
+          "type": "object",
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "type": {
+              "const": "map"
+            },
+            "worldAsset": {
+              "type": "string",
+              "minLength": 1
+            },
+            "requiredPackages": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "cosmetic": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/baseContent"
+        },
+        {
+          "type": "object",
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "type": {
+              "const": "cosmetic"
+            },
+            "cosmeticKind": {
+              "enum": [
+                "outfit",
+                "backpack",
+                "pickaxe",
+                "emote",
+                "other"
+              ]
+            }
+          }
+        }
+      ]
+    }
+  }
+}
